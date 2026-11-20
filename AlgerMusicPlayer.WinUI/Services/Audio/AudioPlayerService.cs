@@ -283,6 +283,23 @@ public class AudioPlayerService : IDisposable
     }
 
     /// <summary>
+    /// 按索引移动播放队列曲目（线程安全，供局域网远程控制调用）
+    /// </summary>
+    public void MoveQueueItemAt(int fromIndex, int toIndex)
+    {
+        RunOnUi(() =>
+        {
+            if (fromIndex < 0 || fromIndex >= Queue.Count || toIndex < 0 || toIndex >= Queue.Count || fromIndex == toIndex)
+            {
+                return;
+            }
+            Queue.Move(fromIndex, toIndex);
+            var snapshot = Queue.ToList();
+            _ = _configService.SaveQueueAsync(snapshot);
+        });
+    }
+
+    /// <summary>
     /// 将指定歌曲移动到“下一首播放”位置（紧跟在当前播放歌曲之后；若当前无播放则移至队首）
     /// </summary>
     public bool MoveQueueItemToNext(SongItem song)
@@ -666,6 +683,8 @@ public class AudioPlayerService : IDisposable
                 });
                 IsBuffering = false;
                 QualityBadgeChanged?.Invoke(GetEffectiveQualityBadge(song));
+                // 直链可能已失效，清除该曲解析缓存以便下次重新解析
+                _unblockService.InvalidateResolvedCache(song);
                 StatusMessage?.Invoke($"播放失败: {ex.Message}");
             }
         }
@@ -766,6 +785,9 @@ public class AudioPlayerService : IDisposable
 
     // 预解析地址有效期（在线直链通常会过期，超过该时间重新解析）
     private static readonly TimeSpan PrefetchTtl = TimeSpan.FromMinutes(10);
+
+    // 官方接口超过该时长未返回时提前并行启动解灰竞速
+    private static readonly TimeSpan SpeculativeUnblockDelay = TimeSpan.FromMilliseconds(800);
 
     /// <summary>
     /// 实时切换当前播放歌曲的音源通道（支持多源自动 / 指定导入脚本 / 指定自带源 / 官方源），保持进度无缝重载
@@ -1861,19 +1883,31 @@ public class AudioPlayerService : IDisposable
         if (song.Source is "qq" or "kugou" or "kuwo" or "migu" &&
             (string.IsNullOrWhiteSpace(forcePlatform) || forcePlatform == song.Source))
         {
-            bool hasEnabledLx = _configService.Settings.LxMusicScripts.Any(x => x.Enabled);
             string? qqFallbackUrl = null;
+            // 官方接口超过 800ms 未返回时，提前并行启动多源解灰，避免两段耗时串行叠加
+            using var specCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<(string? Url, string Platform)>? specUnblock = null;
+            Task<(string? Url, string Platform)> StartUnblock() => _unblockService.MatchAudioUrlAsync(
+                song, null, specCts.Token, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+
             if (song.Source == "qq" && !string.IsNullOrWhiteSpace(song.QqSongMid))
             {
-                var qqUrl = await _qqMusicService.GetSongPlayUrlAsync(
-                    song.QqSongMid, ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade && !hasEnabledLx);
+                var qqTask = _qqMusicService.GetSongPlayUrlAsync(
+                    song.QqSongMid, ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+                if (!isPrefetch && _configService.Settings.EnableMusicUnblock &&
+                    await Task.WhenAny(qqTask, Task.Delay(SpeculativeUnblockDelay, ct)) != qqTask)
+                {
+                    specUnblock = StartUnblock();
+                }
+                var qqUrl = await qqTask;
                 if (!string.IsNullOrWhiteSpace(qqUrl))
                 {
                     var (qqActualLevel, qqKbps, qqBadge) = ResolveQqUrlQuality(qqUrl);
                     bool qqIsFlac = MusicQualityLevel.GetQualityRank(qqActualLevel) >= MusicQualityLevel.GetQualityRank(MusicQualityLevel.Lossless);
 
-                    if (qqIsFlac || !preferLossless || (canFastStartAndUpgrade && !hasEnabledLx))
+                    if (qqIsFlac || !preferLossless || canFastStartAndUpgrade)
                     {
+                        specCts.Cancel();
                         RecordResolvedSongQuality(song, "qq", userQuality, qqActualLevel, qqUrl, qqKbps, 0);
                         ApplyResolvedPlaybackInfo(song, "qq", qqUrl, qqBadge, isPrefetch);
                         if (!qqIsFlac && canFastStartAndUpgrade && _configService.Settings.EnableMusicUnblock)
@@ -1886,8 +1920,7 @@ public class AudioPlayerService : IDisposable
                 }
             }
 
-            var (unblockUrl, platform) = await _unblockService.MatchAudioUrlAsync(
-                song, null, ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+            var (unblockUrl, platform) = await (specUnblock ?? StartUnblock());
             if (!string.IsNullOrWhiteSpace(unblockUrl))
             {
                 bool ubIsFlac = unblockUrl.Contains(".flac", StringComparison.OrdinalIgnoreCase) ||
@@ -1974,8 +2007,19 @@ public class AudioPlayerService : IDisposable
         // 4. 尝试网易云官方 EAPI 获取音频流（含真实返回音质 level 与码率 br）
         if (song.NumericId > 0)
         {
-            var (url, encodeType, actualLevel, sizeBytes, br, isFreeTrial) = await _apiClient.GetSongUrlWithLevelAsync(
-                song.NumericId, userQuality);
+            // VIP/付费歌曲或官方接口超过 800ms 未返回时，提前并行启动多源解灰，避免两段耗时串行叠加
+            using var neSpecCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<(string? Url, string Platform)>? neSpecUnblock = null;
+            Task<(string? Url, string Platform)> StartNeUnblock() => _unblockService.MatchAudioUrlAsync(
+                song, null, neSpecCts.Token, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+
+            var officialTask = _apiClient.GetSongUrlWithLevelAsync(song.NumericId, userQuality);
+            if (!isPrefetch && _configService.Settings.EnableMusicUnblock &&
+                (song.Fee is 1 or 4 || await Task.WhenAny(officialTask, Task.Delay(SpeculativeUnblockDelay, ct)) != officialTask))
+            {
+                neSpecUnblock = StartNeUnblock();
+            }
+            var (url, encodeType, actualLevel, sizeBytes, br, isFreeTrial) = await officialTask;
 
             bool isOfficialLossless = !string.IsNullOrWhiteSpace(url) &&
                                       !isFreeTrial &&
@@ -1992,6 +2036,7 @@ public class AudioPlayerService : IDisposable
             if (!string.IsNullOrWhiteSpace(url) && !isFreeTrial &&
                 (!preferLossless || (isOfficialLossless && (!wantsMasterOrHires || isOfficialMasterOrHires)) || !_configService.Settings.EnableMusicUnblock))
             {
+                neSpecCts.Cancel();
                 var neteaseBadge = MusicQualityLevel.FormatActualQualityBadge(actualLevel, encodeType, br, userQuality);
                 RecordResolvedSongQuality(song, "netease", userQuality, actualLevel, url, br >= 1000 ? br / 1000 : br, sizeBytes);
                 ApplyResolvedPlaybackInfo(song, "netease", url, neteaseBadge, isPrefetch);
@@ -2002,6 +2047,7 @@ public class AudioPlayerService : IDisposable
             //    预解析下一首时时间充裕，仍走下面的同步解灰流程直接拿无损
             if (!isPrefetch && !string.IsNullOrWhiteSpace(url) && !isFreeTrial)
             {
+                neSpecCts.Cancel();
                 var quickBadge = MusicQualityLevel.FormatActualQualityBadge(actualLevel, encodeType, br, userQuality);
                 RecordResolvedSongQuality(song, "netease", userQuality, actualLevel, url, br >= 1000 ? br / 1000 : br, sizeBytes);
                 ApplyResolvedPlaybackInfo(song, "netease", url, quickBadge, isPrefetch);
@@ -2012,7 +2058,7 @@ public class AudioPlayerService : IDisposable
             // 6. 若为 VIP 试听/无版权，或用户请求了超清母带/Hi-Res/无损但官方因非 SVIP 降级到了有损 MP3，调用多音源解灰/目标音质通道
             if (_configService.Settings.EnableMusicUnblock)
             {
-                var (unblockUrl, platform) = await _unblockService.MatchAudioUrlAsync(song, null, ct, preferLossless, userQuality);
+                var (unblockUrl, platform) = await (neSpecUnblock ?? StartNeUnblock());
                 if (!string.IsNullOrWhiteSpace(unblockUrl))
                 {
                     bool unblockIsFlac = unblockUrl.Contains(".flac", StringComparison.OrdinalIgnoreCase) ||
@@ -2028,6 +2074,10 @@ public class AudioPlayerService : IDisposable
                         var unblockBadge = _unblockService.FormatResolvedQualityBadge(unblockUrl, song, userQuality);
                         RecordResolvedSongQuality(song, platform, userQuality, null, unblockUrl, _unblockService.LastResolvedBitrateKbps, _unblockService.LastResolvedSizeBytes);
                         ApplyResolvedPlaybackInfo(song, platform, unblockUrl, unblockBadge, isPrefetch);
+                        if (!unblockIsFlac && canFastStartAndUpgrade)
+                        {
+                            _pendingLosslessUpgrade = (song.Id, Math.Max(_unblockService.LastResolvedBitrateKbps, 128) * 1000, false);
+                        }
                         return unblockUrl;
                     }
                 }
@@ -3538,6 +3588,8 @@ public class AudioPlayerService : IDisposable
             if ((Duration - resumePos).TotalSeconds > 10)
             {
                 _streamRetrySongId = cur.Id;
+                // 直链可能过期，清除解析缓存强制重新解析
+                _unblockService.InvalidateResolvedCache(cur);
                 StatusMessage?.Invoke($"《{cur.Name}》音频流中断，正在重新连接...");
                 RunOnUi(() => _ = PlaySongAsync(cur, initialSeekPosition: resumePos));
                 return;

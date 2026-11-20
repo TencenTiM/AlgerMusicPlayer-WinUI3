@@ -140,7 +140,7 @@ public sealed class LxScriptHostService : IDisposable
     }
 
     /// <summary>
-    /// 分批并发竞速（每批最多 3 个脚本）+ 首选脚本优先解析歌曲直链，尊重单脚本请求频控
+    /// 全部已启用脚本同时并发竞速（单脚本内部频控不变）+ 首选脚本优先采用；acceptLossyImmediately 为 true 时首个可播结果立即返回（先播后升级）
     /// </summary>
     public async Task<(string? Url, string Quality, string ScriptName)> GetMusicUrlFromScriptsAsync(
         IReadOnlyList<LxScriptItem> allScripts,
@@ -148,7 +148,8 @@ public sealed class LxScriptHostService : IDisposable
         SongItem song,
         string preferQuality,
         Func<string, Task<bool>>? urlValidator,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool acceptLossyImmediately = false)
     {
         if (allScripts == null || allScripts.Count == 0) return (null, "", "");
 
@@ -159,52 +160,45 @@ public sealed class LxScriptHostService : IDisposable
 
         if (ordered.Count == 0) return (null, "", "");
 
-        bool wantsLossless = preferQuality.StartsWith("flac", StringComparison.OrdinalIgnoreCase);
+        bool wantsLossless = preferQuality.StartsWith("flac", StringComparison.OrdinalIgnoreCase) && !acceptLossyImmediately;
         (string? Url, string Quality, string ScriptName)? fallback = null;
-        const int WaveConcurrency = 3;
 
-        for (int i = 0; i < ordered.Count; i += WaveConcurrency)
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var tasks = ordered
+            .Select(s => EvaluateSingleScriptAsync(s, song, preferQuality, urlValidator, raceCts.Token))
+            .ToList();
+
+        bool startedLosslessGraceWindow = false;
+        while (tasks.Count > 0)
         {
-            if (ct.IsCancellationRequested) break;
+            var finished = await Task.WhenAny(tasks);
+            tasks.Remove(finished);
 
-            var waveScripts = ordered.Skip(i).Take(WaveConcurrency).ToList();
-            using var waveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var tasks = waveScripts
-                .Select(s => EvaluateSingleScriptAsync(s, song, preferQuality, urlValidator, waveCts.Token))
-                .ToList();
-
-            bool startedLosslessGraceWindow = false;
-            while (tasks.Count > 0)
+            (string? Url, string Quality, string ScriptName) res;
+            try
             {
-                var finished = await Task.WhenAny(tasks);
-                tasks.Remove(finished);
+                res = await finished;
+            }
+            catch
+            {
+                continue;
+            }
 
-                (string? Url, string Quality, string ScriptName) res;
-                try
-                {
-                    res = await finished;
-                }
-                catch
-                {
-                    continue;
-                }
+            if (string.IsNullOrWhiteSpace(res.Url)) continue;
 
-                if (string.IsNullOrWhiteSpace(res.Url)) continue;
+            bool isLossless = res.Quality.StartsWith("flac", StringComparison.OrdinalIgnoreCase) ||
+                              res.Url.Contains(".flac", StringComparison.OrdinalIgnoreCase);
+            if (!wantsLossless || isLossless)
+            {
+                raceCts.Cancel();
+                return res;
+            }
 
-                bool isLossless = res.Quality.StartsWith("flac", StringComparison.OrdinalIgnoreCase) ||
-                                  res.Url.Contains(".flac", StringComparison.OrdinalIgnoreCase);
-                if (!wantsLossless || isLossless)
-                {
-                    waveCts.Cancel();
-                    return res;
-                }
-
-                fallback ??= res;
-                if (!startedLosslessGraceWindow && tasks.Count > 0)
-                {
-                    startedLosslessGraceWindow = true;
-                    waveCts.CancelAfter(TimeSpan.FromMilliseconds(1800));
-                }
+            fallback ??= res;
+            if (!startedLosslessGraceWindow && tasks.Count > 0)
+            {
+                startedLosslessGraceWindow = true;
+                raceCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
             }
         }
 
@@ -845,7 +839,8 @@ public sealed class LxScriptHostService : IDisposable
                 }
             }
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 1000, 60000)));
+            // 脚本请求超时统一封顶 6 秒，避免单个失效接口拖住整场竞速
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 1000, 6000)));
             using var resp = await _httpClient.SendAsync(req, cts.Token);
             var raw = await resp.Content.ReadAsStringAsync(cts.Token);
 

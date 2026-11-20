@@ -198,17 +198,15 @@ public class UnblockMusicService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        // 若配置了自定义 Unblock HTTP 服务地址（且未限定于特定非 custom 平台），优先尝试或参与竞速
+        // 若配置了自定义 Unblock HTTP 服务地址（且未限定于特定非 custom 平台），直接加入并发竞速（不再前置串行等待）
         bool allowCustomFastCheck = !string.IsNullOrWhiteSpace(_configService.Settings.CustomUnblockApiUrl) &&
                                     (preferredPlatforms == null || platforms.Any(p => p.Equals("custom", StringComparison.OrdinalIgnoreCase)));
-        if (allowCustomFastCheck)
+        if (allowCustomFastCheck && !platforms.Any(p => p.Equals("custom", StringComparison.OrdinalIgnoreCase)))
         {
-            var customUrl = await TryCustomEndpointAsync(song, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(customUrl))
-            {
-                LastResolvedSourceName = "custom";
-                return (customUrl, "custom");
-            }
+            platforms.Insert(0, "custom");
+        }
+        else if (!allowCustomFastCheck)
+        {
             platforms.RemoveAll(p => p.Equals("custom", StringComparison.OrdinalIgnoreCase));
         }
 
@@ -217,18 +215,75 @@ public class UnblockMusicService
             return (null, string.Empty);
         }
 
-        // 真正 Task.WhenAny 并发竞速：谁先返回合格音频流立刻采用并取消其余慢请求，消除队头阻塞
+        // 1. 单曲解析结果缓存：同一首歌同一音质短时间内直接复用（快速起播允许复用有损结果，无损升级只复用最终结果）
+        var cacheKey = BuildResolveCacheKey(song, preferLossless, targetQualityLevel, preferredPlatforms);
+        if (!string.IsNullOrEmpty(cacheKey) &&
+            _resolvedUrlCache.TryGetValue(cacheKey, out var cachedEntry) &&
+            DateTime.UtcNow - cachedEntry.Time < ResolvedUrlCacheTtl)
+        {
+            bool cachedLossless = cachedEntry.Url.Contains(".flac", StringComparison.OrdinalIgnoreCase) || cachedEntry.Kbps > 400;
+            if (!preferLossless || cachedLossless || allowFastStart || cachedEntry.IsFinal)
+            {
+                LastResolvedBitrateKbps = cachedEntry.Kbps;
+                LastResolvedSizeBytes = cachedEntry.Size;
+                LastResolvedSourceName = cachedEntry.Platform;
+                return (cachedEntry.Url, cachedEntry.Platform);
+            }
+        }
+
+        // 2. 跳过本曲近期已失败的音源（全部失败过时清空记录重新全量尝试）
+        var songKey = GetSongKey(song);
+        if (!string.IsNullOrEmpty(songKey) && preferredPlatforms == null)
+        {
+            var alive = platforms.Where(p => !IsSourceRecentlyFailed(songKey, p)).ToList();
+            if (alive.Count > 0)
+            {
+                platforms = alive;
+            }
+            else
+            {
+                foreach (var p in platforms) _failedSources.TryRemove($"{songKey}|{p.ToLowerInvariant()}", out _);
+            }
+        }
+
+        // 真正 Task.WhenAny 并发竞速：谁先返回合格音频流立刻采用并取消其余慢请求，消除队头阻塞（自定义接口同场竞速，不再单独前置等待）
         using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        overallCts.CancelAfter(TimeSpan.FromSeconds(10));
-        var pending = platforms
-            .Select(p => ResolveSinglePlatformAsync(song, p, preferLossless, targetQualityLevel, overallCts.Token))
-            .ToList();
+        overallCts.CancelAfter(allowFastStart ? FastStartOverallTimeout : FullSearchOverallTimeout);
+        bool winnerCancelled = false;
+
+        var taskToPlatform = new Dictionary<Task<(string Url, string Platform, ResolveInfo Info)?>, string>();
+        Task<(string Url, string Platform, ResolveInfo Info)?> StartBranch(string p)
+        {
+            var t = ResolveSinglePlatformAsync(song, p, preferLossless, targetQualityLevel, overallCts.Token, allowFastStart);
+            taskToPlatform[t] = p;
+            return t;
+        }
+
+        // 3. 单曲命中源记忆：上次成功的音源先行起跑并给予短暂领先窗口
+        var pending = new List<Task<(string Url, string Platform, ResolveInfo Info)?>>();
+        string? hinted = null;
+        if (!string.IsNullOrEmpty(songKey) &&
+            _songSourceHint.TryGetValue(songKey, out var hintPlat) &&
+            platforms.Any(p => p.Equals(hintPlat, StringComparison.OrdinalIgnoreCase)))
+        {
+            hinted = platforms.First(p => p.Equals(hintPlat, StringComparison.OrdinalIgnoreCase));
+            var hintTask = StartBranch(hinted);
+            await Task.WhenAny(hintTask, Task.Delay(HintedHeadStart, overallCts.Token)).ConfigureAwait(false);
+            pending.Add(hintTask);
+        }
+        foreach (var p in platforms)
+        {
+            if (hinted != null && p.Equals(hinted, StringComparison.OrdinalIgnoreCase)) continue;
+            if (overallCts.IsCancellationRequested) break;
+            pending.Add(StartBranch(p));
+        }
 
         (string Url, string Platform, ResolveInfo Info)? fallback = null;
         while (pending.Count > 0)
         {
             var finished = await Task.WhenAny(pending);
             pending.Remove(finished);
+            taskToPlatform.TryGetValue(finished, out var finishedPlat);
 
             (string Url, string Platform, ResolveInfo Info)? result = null;
             try
@@ -237,49 +292,198 @@ public class UnblockMusicService
             }
             catch
             {
-                continue;
+                // 视为失败
             }
 
-            if (result == null) continue;
+            if (result == null)
+            {
+                if (!overallCts.IsCancellationRequested && !string.IsNullOrEmpty(finishedPlat))
+                {
+                    MarkSourceFailed(songKey, finishedPlat);
+                }
+                continue;
+            }
 
             bool isLosslessResult = result.Value.Url.Contains(".flac", StringComparison.OrdinalIgnoreCase) ||
                                     result.Value.Info.Kbps > 400;
             if (!preferLossless || isLosslessResult || allowFastStart)
             {
+                winnerCancelled = true;
                 overallCts.Cancel();
-                LastResolvedBitrateKbps = result.Value.Info.Kbps;
-                LastResolvedSizeBytes = result.Value.Info.Size;
-                var resolvedPlat = !string.IsNullOrWhiteSpace(result.Value.Info.SourceDetailName)
-                    ? result.Value.Info.SourceDetailName
-                    : result.Value.Platform;
-                LastResolvedSourceName = resolvedPlat;
-                return (result.Value.Url, resolvedPlat);
+                return CommitResolved(song, cacheKey, songKey, result.Value, isFinal: !preferLossless || isLosslessResult);
             }
 
             if (fallback == null || result.Value.Info.Kbps > fallback.Value.Info.Kbps)
             {
                 bool firstLossyHit = fallback == null;
                 fallback = result;
-                // 无损优先但不想先播有损时，拿到首个可播有损后最多再等 2.2 秒让无损超车
+                // 无损优先但不先播有损时，拿到首个可播有损后最多再等一小段时间让无损超车
                 if (firstLossyHit)
                 {
-                    overallCts.CancelAfter(TimeSpan.FromMilliseconds(2200));
+                    overallCts.CancelAfter(LossyGraceWindow);
+                }
+            }
+        }
+
+        // 整体超时且无人胜出：仍未完成的音源计为本曲失败，下次跳过
+        if (!winnerCancelled && overallCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested && fallback == null)
+        {
+            foreach (var kv in taskToPlatform)
+            {
+                if (!kv.Key.IsCompletedSuccessfully || kv.Key.Result == null)
+                {
+                    MarkSourceFailed(songKey, kv.Value);
                 }
             }
         }
 
         if (fallback != null)
         {
-            LastResolvedBitrateKbps = fallback.Value.Info.Kbps;
-            LastResolvedSizeBytes = fallback.Value.Info.Size;
-            var fallbackPlat = !string.IsNullOrWhiteSpace(fallback.Value.Info.SourceDetailName)
-                ? fallback.Value.Info.SourceDetailName
-                : fallback.Value.Platform;
-            LastResolvedSourceName = fallbackPlat;
-            return (fallback.Value.Url, fallbackPlat);
+            // 完整搜索后仍无无损：有损结果即为最终结果
+            return CommitResolved(song, cacheKey, songKey, fallback.Value, isFinal: true);
         }
 
         return (null, string.Empty);
+    }
+
+    // ==================== 解析加速：缓存 / 命中源记忆 / 失败源跳过 ====================
+
+    private static readonly TimeSpan ResolvedUrlCacheTtl = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan FailedSourceTtl = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan FastStartOverallTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan FullSearchOverallTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan LossyGraceWindow = TimeSpan.FromMilliseconds(1200);
+    private static readonly TimeSpan HintedHeadStart = TimeSpan.FromMilliseconds(1500);
+
+    private sealed record ResolvedCacheEntry(string Url, string Platform, int Kbps, long Size, bool IsFinal, DateTime Time);
+
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, ResolvedCacheEntry> _resolvedUrlCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, string> _songSourceHint = new(StringComparer.OrdinalIgnoreCase);
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _failedSources = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string GetSongKey(SongItem song) => song?.Id ?? string.Empty;
+
+    private static string BuildResolveCacheKey(SongItem song, bool preferLossless, string? targetQualityLevel, IEnumerable<string>? preferredPlatforms)
+    {
+        var id = GetSongKey(song);
+        if (string.IsNullOrEmpty(id)) return string.Empty;
+        var plats = preferredPlatforms == null
+            ? "*"
+            : string.Join(",", preferredPlatforms.Select(p => p.ToLowerInvariant()).OrderBy(p => p, StringComparer.Ordinal));
+        return $"{id}|{(preferLossless ? 1 : 0)}|{(targetQualityLevel ?? string.Empty).ToLowerInvariant()}|{plats}";
+    }
+
+    private bool IsSourceRecentlyFailed(string songKey, string platform)
+    {
+        var key = $"{songKey}|{platform.ToLowerInvariant()}";
+        if (!_failedSources.TryGetValue(key, out var at)) return false;
+        if (DateTime.UtcNow - at < FailedSourceTtl) return true;
+        _failedSources.TryRemove(key, out _);
+        return false;
+    }
+
+    private void MarkSourceFailed(string songKey, string platform)
+    {
+        if (string.IsNullOrEmpty(songKey) || string.IsNullOrEmpty(platform)) return;
+        _failedSources[$"{songKey}|{platform.ToLowerInvariant()}"] = DateTime.UtcNow;
+    }
+
+    private (string? Url, string Platform) CommitResolved(
+        SongItem song, string cacheKey, string songKey, (string Url, string Platform, ResolveInfo Info) result, bool isFinal)
+    {
+        LastResolvedBitrateKbps = result.Info.Kbps;
+        LastResolvedSizeBytes = result.Info.Size;
+        var resolvedPlat = !string.IsNullOrWhiteSpace(result.Info.SourceDetailName)
+            ? result.Info.SourceDetailName
+            : result.Platform;
+        LastResolvedSourceName = resolvedPlat;
+
+        if (!string.IsNullOrEmpty(songKey))
+        {
+            _songSourceHint[songKey] = result.Platform;
+            _failedSources.TryRemove($"{songKey}|{result.Platform.ToLowerInvariant()}", out _);
+        }
+
+        if (!string.IsNullOrEmpty(cacheKey))
+        {
+            // 已有最终结果时不被非最终的有损结果覆盖
+            if (isFinal || !_resolvedUrlCache.TryGetValue(cacheKey, out var old) || !old.IsFinal || DateTime.UtcNow - old.Time >= ResolvedUrlCacheTtl)
+            {
+                _resolvedUrlCache[cacheKey] = new ResolvedCacheEntry(result.Url, resolvedPlat, result.Info.Kbps, result.Info.Size, isFinal, DateTime.UtcNow);
+            }
+            if (_resolvedUrlCache.Count > 500)
+            {
+                foreach (var kv in _resolvedUrlCache.Where(kv => DateTime.UtcNow - kv.Value.Time >= ResolvedUrlCacheTtl).ToList())
+                {
+                    _resolvedUrlCache.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        return (result.Url, resolvedPlat);
+    }
+
+    /// <summary>
+    /// 清除指定歌曲的解析缓存（直链失效、播放报错时调用）
+    /// </summary>
+    public void InvalidateResolvedCache(SongItem song)
+    {
+        var id = GetSongKey(song);
+        if (string.IsNullOrEmpty(id)) return;
+        foreach (var key in _resolvedUrlCache.Keys.Where(k => k.StartsWith(id + "|", StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            _resolvedUrlCache.TryRemove(key, out _);
+        }
+    }
+
+    /// <summary>
+    /// 生成用于各平台检索的标准化关键词：去掉 feat./Live/伴奏/版本等后缀，只保留首位歌手，提高匹配命中率
+    /// </summary>
+    internal static string BuildSearchKeyword(SongItem song)
+    {
+        var name = NormalizeSongTitle(song.Name);
+        var artist = song.Artists.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.Name))?.Name
+                     ?? song.ArtistText.Split(['/', ',', '、', '&'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()
+                     ?? string.Empty;
+        artist = artist.Trim();
+        if (artist == "未知歌手") artist = string.Empty;
+        return $"{name} {artist}".Trim();
+    }
+
+    private static readonly Regex TitleNoiseRegex = new(
+        @"[\(（\[【][^\)）\]】]*(feat|ft\.|with|live|伴奏|纯音乐|instrumental|remix|version|ver\.|版|cover|翻唱|现场|dj)[^\)）\]】]*[\)）\]】]|\s+-\s+.*(伴奏|live|remix|version|版).*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static string NormalizeSongTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+        var cleaned = TitleNoiseRegex.Replace(title, " ");
+        cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? title.Trim() : cleaned;
+    }
+
+    /// <summary>
+    /// 从候选结果中按时长最接近原曲挑选（差距 15 秒内优先），无时长信息时取第一条
+    /// </summary>
+    private static int PickIndexByDuration(IReadOnlyList<int> candidateDurationsSec, long expectedMs)
+    {
+        if (candidateDurationsSec.Count == 0) return -1;
+        if (expectedMs <= 0) return 0;
+        int expectedSec = (int)(expectedMs / 1000);
+        int best = 0;
+        int bestDiff = int.MaxValue;
+        for (int i = 0; i < candidateDurationsSec.Count; i++)
+        {
+            int d = candidateDurationsSec[i];
+            if (d <= 0) continue;
+            int diff = Math.Abs(d - expectedSec);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                best = i;
+            }
+        }
+        return bestDiff <= 15 ? best : 0;
     }
 
     // 并发解析时每个平台独立记录码率/体积与具体脚本名称，避免互相覆盖 LastResolved* 字段
@@ -325,7 +529,7 @@ public class UnblockMusicService
     /// 解析单个平台并校验结果是否为完整歌曲（异常或不合格返回 null）
     /// </summary>
     private async Task<(string Url, string Platform, ResolveInfo Info)?> ResolveSinglePlatformAsync(
-        SongItem song, string platform, bool preferLossless, string? targetQualityLevel, CancellationToken ct)
+        SongItem song, string platform, bool preferLossless, string? targetQualityLevel, CancellationToken ct, bool allowFastStart = false)
     {
         var info = new ResolveInfo();
         _resolveInfo.Value = info;
@@ -340,7 +544,7 @@ public class UnblockMusicService
                 "qq" => await TryGdStudioSourceAsync(song, "tencent", preferLossless, ct, targetQualityLevel),
                 "joox" => await TryGdStudioSourceAsync(song, "joox", preferLossless, ct, targetQualityLevel),
                 "gdmusic" => await TryGdMusicMultiSourceAsync(song, preferLossless, ct, targetQualityLevel),
-                "lxmusic" => await TryLxMusicAsync(song, preferLossless, ct, targetQualityLevel),
+                "lxmusic" => await TryLxMusicAsync(song, preferLossless, ct, targetQualityLevel, allowFastStart),
                 "custom" => await TryCustomEndpointAsync(song, ct),
                 _ => null
             };
@@ -384,7 +588,7 @@ public class UnblockMusicService
         try
         {
             using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            probeCts.CancelAfter(TimeSpan.FromSeconds(2));
+            probeCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Range = new global::System.Net.Http.Headers.RangeHeaderValue(0, 0);
             if (url.Contains(GdStudioHost, StringComparison.OrdinalIgnoreCase))
@@ -531,7 +735,7 @@ public class UnblockMusicService
         string? musicRid = song.KuwoRid;
         if (string.IsNullOrWhiteSpace(musicRid))
         {
-            var keyword = $"{song.Name} {song.ArtistText}".Trim();
+            var keyword = BuildSearchKeyword(song);
             var searchUrl = $"http://search.kuwo.cn/r.s?client=kt&all={Uri.EscapeDataString(keyword)}&pn=0&rn=5&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1";
 
             var raw = await _httpClient.GetStringAsync(searchUrl, ct);
@@ -543,7 +747,10 @@ public class UnblockMusicService
                 return null;
             }
 
-            var first = abslist[0];
+            // 按时长最接近原曲挑选候选，避免误匹配同名翻唱/Live 版
+            var items = abslist.EnumerateArray().ToList();
+            var durations = items.Select(it => int.TryParse(it.GetStringProp("DURATION"), out var d) ? d : 0).ToList();
+            var first = items[Math.Max(0, PickIndexByDuration(durations, song.DurationMs))];
             musicRid = first.GetStringProp("MUSICRID").Replace("MUSIC_", "");
         }
         if (string.IsNullOrWhiteSpace(musicRid)) return null;
@@ -583,7 +790,7 @@ public class UnblockMusicService
         if (string.IsNullOrWhiteSpace(resHash) && string.IsNullOrWhiteSpace(sqHash) &&
             string.IsNullOrWhiteSpace(hqHash) && string.IsNullOrWhiteSpace(stdHash))
         {
-            var keyword = $"{song.Name} {song.ArtistText}".Trim();
+            var keyword = BuildSearchKeyword(song);
             var searchUrl = $"http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={Uri.EscapeDataString(keyword)}&page=1&pagesize=5&showtype=1";
 
             var json = await _httpClient.GetStringAsync(searchUrl, ct);
@@ -596,7 +803,10 @@ public class UnblockMusicService
                 return null;
             }
 
-            var first = infoArr[0];
+            // 按时长最接近原曲挑选候选
+            var kgItems = infoArr.EnumerateArray().ToList();
+            var kgDurations = kgItems.Select(it => it.GetIntProp("duration")).ToList();
+            var first = kgItems[Math.Max(0, PickIndexByDuration(kgDurations, song.DurationMs))];
             albumId = first.GetStringProp("album_id");
             resHash = first.GetStringProp("ResFileHash");
             if (string.IsNullOrWhiteSpace(resHash)) resHash = first.GetStringProp("reshash");
@@ -686,36 +896,19 @@ public class UnblockMusicService
             }
         }
 
-        // 1. 原生直连快通道（网易云 NumericId / 酷我 KuwoRid：0 搜索单次直达）
+        // 所有分支（原生 ID 直连 / 高命中源检索 / 全网自动换源）同时起跑，谁先拿到合格结果立即采用
+        var branches = new List<Func<CancellationToken, Task<string?>>>();
         if (song.NumericId > 0)
         {
-            var directNetease = await TryGdStudioDirectUrlByIdAsync(song.NumericId.ToString(), "netease", preferLossless, ct, targetQualityLevel);
-            if (!string.IsNullOrWhiteSpace(directNetease))
-            {
-                var info = GetCurrentResolvedInfo();
-                if (!preferLossless || IsLosslessCandidate(directNetease, info.Kbps))
-                {
-                    return directNetease;
-                }
-                ConsiderFallback(directNetease, info.Kbps, info.Size);
-            }
+            var nid = song.NumericId.ToString();
+            branches.Add(token => TryGdStudioDirectUrlByIdAsync(nid, "netease", preferLossless, token, targetQualityLevel));
         }
-
         if (!string.IsNullOrWhiteSpace(song.KuwoRid))
         {
-            var directKuwo = await TryGdStudioDirectUrlByIdAsync(song.KuwoRid, "kuwo", preferLossless, ct, targetQualityLevel);
-            if (!string.IsNullOrWhiteSpace(directKuwo))
-            {
-                var info = GetCurrentResolvedInfo();
-                if (!preferLossless || IsLosslessCandidate(directKuwo, info.Kbps))
-                {
-                    return directKuwo;
-                }
-                ConsiderFallback(directKuwo, info.Kbps, info.Size);
-            }
+            var rid = song.KuwoRid;
+            branches.Add(token => TryGdStudioDirectUrlByIdAsync(rid, "kuwo", preferLossless, token, targetQualityLevel));
         }
 
-        // 2. 按歌曲来源精选前 3 个高命中源并发竞速（避免 5 源串行检索耗时 8~12 秒）
         var primarySources = new List<string>();
         var rawSource = (song.Source ?? string.Empty).Trim().ToLowerInvariant();
         if (rawSource == "qq") primarySources.Add("tencent");
@@ -729,60 +922,47 @@ public class UnblockMusicService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(3)
             .ToList();
-
-        if (topSources.Count > 0 && !ct.IsCancellationRequested)
+        foreach (var src in topSources)
         {
-            using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var branchTasks = topSources.Select(async src =>
-            {
-                var branchInfo = new ResolveInfo();
-                _resolveInfo.Value = branchInfo;
-                var url = await TryGdStudioSourceAsync(song, src, preferLossless, raceCts.Token, targetQualityLevel);
-                return (Url: url, Info: branchInfo);
-            }).ToList();
-
-            while (branchTasks.Count > 0)
-            {
-                var finished = await Task.WhenAny(branchTasks);
-                branchTasks.Remove(finished);
-                try
-                {
-                    var res = await finished;
-                    if (string.IsNullOrWhiteSpace(res.Url)) continue;
-                    if (!preferLossless || IsLosslessCandidate(res.Url, res.Info.Kbps))
-                    {
-                        raceCts.Cancel();
-                        SetResolvedInfo(res.Info.Kbps, res.Info.Size);
-                        return res.Url;
-                    }
-                    ConsiderFallback(res.Url, res.Info.Kbps, res.Info.Size);
-                }
-                catch
-                {
-                    // 单分支失败继续等待其余分支
-                }
-            }
+            branches.Add(token => TryGdStudioSourceAsync(song, src, preferLossless, token, targetQualityLevel));
         }
+        branches.Add(token => TryGdStudioAutoSourceAsync(song, preferLossless, token, targetQualityLevel));
 
-        // 3. 若主源未命中无损且尚未拿到任何可用兜底，尝试 GD 全网自动换源
-        if (string.IsNullOrWhiteSpace(fallbackUrl) && !ct.IsCancellationRequested)
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var branchTasks = branches.Select(async run =>
         {
-            var autoInfo = new ResolveInfo();
-            var prevInfo = _resolveInfo.Value;
-            _resolveInfo.Value = autoInfo;
+            var branchInfo = new ResolveInfo();
+            _resolveInfo.Value = branchInfo;
+            var url = await run(raceCts.Token);
+            return (Url: url, Info: branchInfo);
+        }).ToList();
+
+        bool graceStarted = false;
+        while (branchTasks.Count > 0)
+        {
+            var finished = await Task.WhenAny(branchTasks);
+            branchTasks.Remove(finished);
             try
             {
-                var autoUrl = await TryGdStudioAutoSourceAsync(song, preferLossless, ct, targetQualityLevel);
-                if (!string.IsNullOrWhiteSpace(autoUrl))
+                var res = await finished;
+                if (string.IsNullOrWhiteSpace(res.Url)) continue;
+                if (!preferLossless || IsLosslessCandidate(res.Url, res.Info.Kbps))
                 {
-                    fallbackUrl = autoUrl;
-                    fallbackKbps = autoInfo.Kbps;
-                    fallbackSize = autoInfo.Size;
+                    raceCts.Cancel();
+                    SetResolvedInfo(res.Info.Kbps, res.Info.Size);
+                    return res.Url;
+                }
+                ConsiderFallback(res.Url, res.Info.Kbps, res.Info.Size);
+                // 拿到首个有损结果后最多再等一小段时间让无损超车
+                if (!graceStarted && branchTasks.Count > 0)
+                {
+                    graceStarted = true;
+                    raceCts.CancelAfter(LossyGraceWindow);
                 }
             }
-            finally
+            catch
             {
-                _resolveInfo.Value = prevInfo;
+                // 单分支失败继续等待其余分支
             }
         }
 
@@ -878,7 +1058,7 @@ public class UnblockMusicService
     /// 落雪音源：按“首选脚本优先 + 其余已启用脚本分批并发竞速”解析直链，记录真实命中的脚本名称
     /// </summary>
     public async Task<string?> TryLxMusicAsync(
-        SongItem song, bool preferLossless, CancellationToken ct, string? targetQualityLevel = null)
+        SongItem song, bool preferLossless, CancellationToken ct, string? targetQualityLevel = null, bool allowFastStart = false)
     {
         var s = _configService.Settings;
         if (s.LxMusicScripts.Count == 0) return null;
@@ -893,7 +1073,8 @@ public class UnblockMusicService
             song,
             lxPrefer,
             u => IsLikelyFullTrackAsync(u, song, ct),
-            ct);
+            ct,
+            acceptLossyImmediately: allowFastStart);
 
         if (string.IsNullOrWhiteSpace(url)) return null;
 
@@ -1025,7 +1206,7 @@ public class UnblockMusicService
             }
         }
 
-        var keyword = $"{song.Name} {song.ArtistText}".Trim();
+        var keyword = BuildSearchKeyword(song);
         if (keyword.Length < 1) return null;
 
         try
