@@ -480,6 +480,11 @@ public sealed class ThirdPartyMusicService
 
         if (node.TryGetProperty("display_info", out var di) && di.ValueKind == global::System.Text.Json.JsonValueKind.Object)
         {
+            if (di.TryGetProperty("cover_url", out var uc0a))
+            {
+                var c = ExtractQishuiCoverUrl(uc0a);
+                if (!string.IsNullOrWhiteSpace(c)) return c;
+            }
             if (di.TryGetProperty("url_cover", out var uc0))
             {
                 var c = ExtractQishuiCoverUrl(uc0);
@@ -488,6 +493,11 @@ public sealed class ThirdPartyMusicService
         }
         if (node.TryGetProperty("base_info", out var bi) && bi.ValueKind == global::System.Text.Json.JsonValueKind.Object)
         {
+            if (bi.TryGetProperty("cover_url", out var uc1a))
+            {
+                var c = ExtractQishuiCoverUrl(uc1a);
+                if (!string.IsNullOrWhiteSpace(c)) return c;
+            }
             if (bi.TryGetProperty("url_cover", out var uc1))
             {
                 var c = ExtractQishuiCoverUrl(uc1);
@@ -596,6 +606,25 @@ public sealed class ThirdPartyMusicService
         if (string.IsNullOrWhiteSpace(coverUrl))
         {
             coverUrl = TryExtractQishuiNodeCover(track);
+        }
+        if (string.IsNullOrWhiteSpace(coverUrl) &&
+            track.TryGetProperty("related_info", out var relForArt) &&
+            relForArt.ValueKind == global::System.Text.Json.JsonValueKind.Object &&
+            relForArt.TryGetProperty("artist_links", out var artLinksForCover) &&
+            artLinksForCover.ValueKind == global::System.Text.Json.JsonValueKind.Array)
+        {
+            foreach (var a in artLinksForCover.EnumerateArray())
+            {
+                if (a.TryGetProperty("url_avatar", out var ua))
+                {
+                    var av = ExtractQishuiCoverUrl(ua);
+                    if (!string.IsNullOrWhiteSpace(av))
+                    {
+                        coverUrl = av;
+                        break;
+                    }
+                }
+            }
         }
 
         long rawDuration = info.GetLongProp("duration_ms");
