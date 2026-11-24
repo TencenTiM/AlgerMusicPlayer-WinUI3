@@ -233,6 +233,44 @@ public partial class LocalMusicScannerService
                     embeddedLyric = RepairLegacyChineseText(tfile.Tag.Lyrics);
                 }
 
+                // 补充读取 FLAC/OGG 的 UNSYNCEDLYRICS 字段与 MP3 的 SYLT 同步歌词（优先带时间戳的版本）
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(embeddedLyric) &&
+                        tfile.GetTag(TagLib.TagTypes.Xiph) is TagLib.Ogg.XiphComment xiph)
+                    {
+                        var xl = xiph.GetFirstField("UNSYNCEDLYRICS") ?? xiph.GetFirstField("LYRICS");
+                        if (!string.IsNullOrWhiteSpace(xl)) embeddedLyric = RepairLegacyChineseText(xl);
+                    }
+
+                    bool hasTimestamps = !string.IsNullOrWhiteSpace(embeddedLyric) &&
+                                         global::System.Text.RegularExpressions.Regex.IsMatch(embeddedLyric, @"\[\d{1,3}:\d{1,2}");
+                    if (!hasTimestamps && tfile.GetTag(TagLib.TagTypes.Id3v2) is TagLib.Id3v2.Tag id3)
+                    {
+                        foreach (var sylt in id3.GetFrames<TagLib.Id3v2.SynchronisedLyricsFrame>())
+                        {
+                            if (sylt.Format != TagLib.Id3v2.TimestampFormat.AbsoluteMilliseconds || sylt.Text is not { Length: > 0 }) continue;
+                            var sb = new global::System.Text.StringBuilder();
+                            foreach (var st in sylt.Text)
+                            {
+                                var ts = TimeSpan.FromMilliseconds(st.Time);
+                                sb.Append($"[{(int)ts.TotalMinutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds:D3}]")
+                                  .Append(RepairLegacyChineseText(st.Text)?.Trim())
+                                  .Append('\n');
+                            }
+                            if (sb.Length > 0)
+                            {
+                                embeddedLyric = sb.ToString();
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // 扩展歌词字段读取失败不影响其他标签
+                }
+
                 durationMs = (long)tfile.Properties.Duration.TotalMilliseconds;
                 if (tfile.Properties.AudioChannels > 0)
                 {

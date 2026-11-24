@@ -41,21 +41,14 @@ public partial class LyricService
             return CreateFallbackLyric("暂无播放歌曲");
         }
 
-        // 本地音乐优先读取音频标签内嵌歌词或同名 .lrc 文件
-        if (!string.IsNullOrWhiteSpace(song.EmbeddedLyric))
+        // 本地音乐：只用内嵌歌词 / 同名本地歌词文件；仅当歌名、歌手、时长与在线曲目完全吻合时才使用在线歌词
+        if (song.IsLocalSong)
         {
-            var embeddedParsed = ParseLyric(song.Id, song.EmbeddedLyric, string.Empty, string.Empty, string.Empty);
-            if (embeddedParsed.Lines.Count > 0) return embeddedParsed;
-        }
+            var localParsed = await TryLoadLocalLyricAsync(song);
+            if (localParsed != null) return localParsed;
 
-        if (!string.IsNullOrWhiteSpace(song.LocalFilePath) && File.Exists(song.LocalFilePath))
-        {
-            var localLrcPath = Path.ChangeExtension(song.LocalFilePath, ".lrc");
-            if (File.Exists(localLrcPath))
-            {
-                var rawLocal = await File.ReadAllTextAsync(localLrcPath);
-                return ParseLyric(song.Id, rawLocal, string.Empty, string.Empty, string.Empty);
-            }
+            var strictOnline = await TryFetchStrictOnlineLyricForLocalAsync(song);
+            return strictOnline ?? CreateFallbackLyric("暂无歌词");
         }
 
         // QQ 音乐曲目获取 QQ 音乐官方歌词
