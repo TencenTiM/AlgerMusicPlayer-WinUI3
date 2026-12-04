@@ -21,7 +21,7 @@ public partial class LyricService
     private static readonly byte[] KrcXorKey =
         [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69];
 
-    private const int LocalDurationToleranceMs = 3000;
+    private const int LocalDurationToleranceMs = 1000;
 
     static LyricService()
     {
@@ -628,15 +628,28 @@ public partial class LyricService
     }
 
     /// <summary>
-    /// 本地歌曲能否参与在线匹配：必须有歌名、歌手与时长
+    /// 本地歌曲能否参与在线匹配：必须有歌名、歌手与时长，且文件名中包含相同歌名（防止标签误填他人歌曲信息）
     /// </summary>
-    private static bool CanStrictMatchOnline(SongItem song) =>
-        NormalizeStrict(song.Name).Length > 0 &&
-        SplitArtists(song.ArtistText).Count > 0 &&
-        song.DurationMs > 0;
+    private static bool CanStrictMatchOnline(SongItem song)
+    {
+        var title = NormalizeStrict(song.Name);
+        if (title.Length == 0 || SplitArtists(song.ArtistText).Count == 0 || song.DurationMs <= 0) return false;
+        if (string.IsNullOrWhiteSpace(song.LocalFilePath)) return false;
+
+        string fileName;
+        try
+        {
+            fileName = NormalizeStrict(Path.GetFileNameWithoutExtension(song.LocalFilePath));
+        }
+        catch
+        {
+            return false;
+        }
+        return fileName.Contains(title, StringComparison.Ordinal);
+    }
 
     /// <summary>
-    /// 严格匹配：歌名标准化后完全一致 + 至少一位歌手完全一致 + 时长相差不超过 3 秒
+    /// 严格匹配：歌名标准化后完全一致 + 至少一位歌手完全一致 + 时长相差不超过 1 秒
     /// </summary>
     private static bool IsStrictMatch(SongItem local, string? candTitle, string? candArtists, long candDurationMs)
     {

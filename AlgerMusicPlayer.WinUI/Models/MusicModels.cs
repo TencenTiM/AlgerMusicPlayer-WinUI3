@@ -1012,6 +1012,7 @@ public partial class LxScriptItem : ObservableObject
     public string Version { get; set; } = "1.0.0";
     public string Author { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
+    public string Homepage { get; set; } = string.Empty;
     public string ScriptContent { get; set; } = string.Empty;
     public string SourceUrl { get; set; } = string.Empty;
 
@@ -1048,6 +1049,120 @@ public partial class LxScriptItem : ObservableObject
         _isPrimary ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     public Microsoft.UI.Xaml.Visibility SetPrimaryButtonVisibility =>
         _isPrimary ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
+
+    private int? _latencyMs;
+    /// <summary>
+    /// 最近测得或实际解析耗时（毫秒）；null 表示尚未测速，-1 表示失败或不可用
+    /// </summary>
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public int? LatencyMs
+    {
+        get => _latencyMs;
+        set
+        {
+            if (SetProperty(ref _latencyMs, value))
+            {
+                NotifyLatencyPropertiesChanged();
+            }
+        }
+    }
+
+    private string _statusDetail = string.Empty;
+    /// <summary>
+    /// 脚本初始化或最近一次测速/解析的状态说明（供 Tooltip 展示错误原因）
+    /// </summary>
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string StatusDetail
+    {
+        get => _statusDetail;
+        set
+        {
+            if (SetProperty(ref _statusDetail, value))
+            {
+                OnPropertyChanged(nameof(LatencyTooltipText));
+            }
+        }
+    }
+
+    private bool _isTestingLatency;
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public bool IsTestingLatency
+    {
+        get => _isTestingLatency;
+        set
+        {
+            if (SetProperty(ref _isTestingLatency, value))
+            {
+                NotifyLatencyPropertiesChanged();
+            }
+        }
+    }
+
+    private void NotifyLatencyPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(LatencyBadgeText));
+        OnPropertyChanged(nameof(LatencyBadgeVisibility));
+        OnPropertyChanged(nameof(LatencyBadgeBackground));
+        OnPropertyChanged(nameof(LatencyBadgeForeground));
+        OnPropertyChanged(nameof(LatencyTooltipText));
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string LatencyBadgeText => _isTestingLatency
+        ? "测速中..."
+        : _latencyMs switch
+        {
+            null => string.Empty,
+            < 0 => "不可用",
+            < 1000 => $"{_latencyMs.Value}ms",
+            _ => $"{_latencyMs.Value / 1000.0:F1}s"
+        };
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Visibility LatencyBadgeVisibility =>
+        _isTestingLatency || _latencyMs.HasValue
+            ? Microsoft.UI.Xaml.Visibility.Visible
+            : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Media.SolidColorBrush LatencyBadgeBackground
+    {
+        get
+        {
+            if (_isTestingLatency) return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(30, 148, 163, 184));
+            return _latencyMs switch
+            {
+                >= 0 and < 500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(34, 34, 197, 94)),
+                >= 500 and < 1500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(36, 245, 158, 11)),
+                _ => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(36, 239, 68, 68))
+            };
+        }
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Media.SolidColorBrush LatencyBadgeForeground
+    {
+        get
+        {
+            if (_isTestingLatency) return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 148, 163, 184));
+            return _latencyMs switch
+            {
+                >= 0 and < 500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94)),
+                >= 500 and < 1500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11)),
+                _ => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68))
+            };
+        }
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string LatencyTooltipText => !string.IsNullOrWhiteSpace(_statusDetail)
+        ? _statusDetail
+        : (_latencyMs switch
+        {
+            null => "尚未测速",
+            < 0 => "脚本初始化或请求失败",
+            _ => $"响应延迟 {_latencyMs.Value} ms"
+        });
 
     public string DisplayMeta => $"v{Version}" + (string.IsNullOrWhiteSpace(Author) ? "" : $" · {Author}");
 }

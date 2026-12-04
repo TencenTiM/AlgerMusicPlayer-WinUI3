@@ -10552,8 +10552,14 @@ self.window=self;self.global=self;
   );
 
   // src/renderer/utils/lxCrypto.ts
+  var toHashInput = (data) => {
+    if (typeof data === "string") return data;
+    if (data instanceof ArrayBuffer) return u8ToWordArray(new Uint8Array(data));
+    if (ArrayBuffer.isView(data)) return u8ToWordArray(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    return String(data ?? "");
+  };
   var md5 = (str) => {
-    return import_crypto_js.default.MD5(str).toString();
+    return import_crypto_js.default.MD5(toHashInput(str)).toString();
   };
   var u8ToWordArray = (u8) => {
     const words = [];
@@ -10565,9 +10571,26 @@ self.window=self;self.global=self;
     return import_crypto_js.default.lib.WordArray.create(words, u8.length);
   };
   var toKeyWordArray = (input) => {
-    if (input == null) return void 0;
-    if (typeof input === "string") return import_crypto_js.default.enc.Utf8.parse(input);
-    if (input instanceof Uint8Array) return u8ToWordArray(input);
+    if (input == null || input === "") return void 0;
+    if (typeof input === "string") {
+      // 兼容真 LX 规范：key/iv 既可能是 UTF-8 原文，也可能是 Base64 编码字符串
+      const utf8Bytes = new TextEncoder().encode(input);
+      if (utf8Bytes.length === 16 || utf8Bytes.length === 24 || utf8Bytes.length === 32) {
+        return u8ToWordArray(utf8Bytes);
+      }
+      if (/^[A-Za-z0-9+/=]+$/.test(input) && input.length % 4 === 0) {
+        try {
+          const decoded = base64Decode(input);
+          if (decoded.length === 16 || decoded.length === 24 || decoded.length === 32) {
+            return u8ToWordArray(decoded);
+          }
+        } catch {
+        }
+      }
+      return import_crypto_js.default.enc.Utf8.parse(input);
+    }
+    if (input instanceof ArrayBuffer) return u8ToWordArray(new Uint8Array(input));
+    if (ArrayBuffer.isView(input)) return u8ToWordArray(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
     return input;
   };
   var aesEncrypt = (buffer, mode, key, iv) => {
@@ -10649,7 +10672,10 @@ self.window=self;self.global=self;
       if (typeof buffer === "string") {
         input = buffer;
       } else {
-        input = new TextDecoder().decode(buffer);
+        const bytes = toBytes(buffer);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        input = bin;
       }
       const encrypted = encrypt.encrypt(input);
       if (!encrypted) {
@@ -10670,23 +10696,26 @@ self.window=self;self.global=self;
     try {
       const decrypt = new JSEncrypt();
       decrypt.setPrivateKey(privateKey);
+      const bytes = toBytes(buffer);
       let binaryString = "";
-      for (let i = 0; i < buffer.length; i++) {
-        binaryString += String.fromCharCode(buffer[i]);
+      for (let i = 0; i < bytes.length; i++) {
+        binaryString += String.fromCharCode(bytes[i]);
       }
       const base64 = btoa(binaryString);
       const decrypted = decrypt.decrypt(base64);
       if (!decrypted) {
         throw new Error("RSA decryption failed");
       }
-      return new TextEncoder().encode(decrypted);
+      const out = new Uint8Array(decrypted.length);
+      for (let i = 0; i < decrypted.length; i++) out[i] = decrypted.charCodeAt(i) & 255;
+      return out;
     } catch (error) {
       console.error("[lxCrypto] RSA 解密失败:", error);
       throw error;
     }
   };
   var getModeFromString = (mode) => {
-    const modeStr = mode.toLowerCase().split("-").pop() || mode.toLowerCase();
+    const modeStr = String(mode || "cbc").toLowerCase().split("-").pop() || "cbc";
     switch (modeStr) {
       case "cbc":
         return import_crypto_js.default.mode.CBC;
@@ -10704,10 +10733,10 @@ self.window=self;self.global=self;
     }
   };
   var sha1 = (str) => {
-    return import_crypto_js.default.SHA1(str).toString();
+    return import_crypto_js.default.SHA1(toHashInput(str)).toString();
   };
   var sha256 = (str) => {
-    return import_crypto_js.default.SHA256(str).toString();
+    return import_crypto_js.default.SHA256(toHashInput(str)).toString();
   };
   var base64Encode = (data) => {
     if (typeof data === "string") {
@@ -10746,6 +10775,33 @@ self.window=self;self.global=self;
   var LxBuffer = class extends Uint8Array {
     toString(encoding = "utf-8") {
       return bytesToString(this, encoding);
+    }
+    static from(data, encoding = "utf-8") {
+      return toLxBuffer(toBytes(data, encoding));
+    }
+    static alloc(size, fill = 0) {
+      const buf = new LxBuffer(size);
+      if (fill !== 0) buf.fill(typeof fill === "string" ? fill.charCodeAt(0) : fill);
+      return buf;
+    }
+    static allocUnsafe(size) {
+      return new LxBuffer(size);
+    }
+    static isBuffer(obj) {
+      return obj instanceof LxBuffer || obj instanceof Uint8Array;
+    }
+    static concat(list, totalLength) {
+      const arrays = list.map((item) => toBytes(item));
+      const len = typeof totalLength === "number" ? totalLength : arrays.reduce((acc, a) => acc + a.length, 0);
+      const out = new LxBuffer(len);
+      let offset = 0;
+      for (const a of arrays) {
+        if (offset >= len) break;
+        const chunk = offset + a.length > len ? a.subarray(0, len - offset) : a;
+        out.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return out;
     }
   };
   var toLxBuffer = (bytes) => new LxBuffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -10807,6 +10863,7 @@ self.window=self;self.global=self;
     const g = globalThis;
     if (!g.window) g.window = g;
     if (!g.global) g.global = g;
+    if (!g.Buffer) g.Buffer = LxBuffer;
   };
   var hardenGlobalScope = () => {
     const blockedKeys = [
@@ -10826,13 +10883,37 @@ self.window=self;self.global=self;
       }
     });
   };
+  var runStreamTransform = async (buffer, makeStream) => {
+    const bytes = toBytes(buffer);
+    const stream = makeStream();
+    const writer = stream.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const reader = stream.readable.getReader();
+    const chunks = [];
+    let done = false;
+    while (!done) {
+      const r = await reader.read();
+      done = r.done;
+      if (r.value) chunks.push(r.value);
+    }
+    const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
+    const out = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.length;
+    }
+    return toLxBuffer(out);
+  };
   var createLxApi = (scriptInfo) => {
     return {
-      version: "2.8.0",
+      // 真 LX Music Desktop 脚本协议版本为 2.0.0（很多服务端/脚本会校验 lx.version === '2.0.0'）
+      version: "2.0.0",
       env: "desktop",
       appInfo: {
-        version: "2.8.0",
-        versionNum: 208,
+        version: "2.9.0",
+        versionNum: 209,
         locale: "zh-cn"
       },
       currentScriptInfo: scriptInfo,
@@ -10845,6 +10926,7 @@ self.window=self;self.global=self;
         if (eventName === "request") {
           requestHandler = handler;
         }
+        return Promise.resolve();
       },
       send: (eventName, data) => {
         if (eventName === "inited") {
@@ -10855,15 +10937,23 @@ self.window=self;self.global=self;
         } else if (eventName === "updateAlert") {
           postLog("info", "[LxScript][updateAlert]", data);
         }
+        return Promise.resolve();
       },
       request: (url, options, callback) => {
+        // 兼容真 LX 规范的 2 参数重载：lx.request(url, callback)
+        if (typeof options === "function") {
+          callback = options;
+          options = {};
+        }
         const requestId = `wreq_${Date.now()}_${requestCounter++}`;
-        pendingHttpCallbacks.set(requestId, callback);
+        if (typeof callback === "function") {
+          pendingHttpCallbacks.set(requestId, callback);
+        }
         postToHost({
           type: "http-request",
           requestId,
-          url,
-          options
+          url: String(url || ""),
+          options: options || {}
         });
         return () => {
           pendingHttpCallbacks.delete(requestId);
@@ -10893,55 +10983,19 @@ self.window=self;self.global=self;
         },
         zlib: {
           inflate: async (buffer) => {
-            try {
-              const ds = new DecompressionStream("deflate");
-              const writer = ds.writable.getWriter();
-              writer.write(buffer);
-              writer.close();
-              const reader = ds.readable.getReader();
-              const chunks = [];
-              let done = false;
-              while (!done) {
-                const result2 = await reader.read();
-                done = result2.done;
-                if (result2.value) chunks.push(result2.value);
+            for (const fmt of ["deflate", "deflate-raw", "gzip"]) {
+              try {
+                return await runStreamTransform(buffer, () => new DecompressionStream(fmt));
+              } catch {
               }
-              const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-              const result = new Uint8Array(totalLength);
-              let offset = 0;
-              for (const chunk of chunks) {
-                result.set(chunk, offset);
-                offset += chunk.length;
-              }
-              return result.buffer;
-            } catch {
-              return buffer;
             }
+            return toLxBuffer(toBytes(buffer));
           },
           deflate: async (buffer) => {
             try {
-              const cs = new CompressionStream("deflate");
-              const writer = cs.writable.getWriter();
-              writer.write(buffer);
-              writer.close();
-              const reader = cs.readable.getReader();
-              const chunks = [];
-              let done = false;
-              while (!done) {
-                const result2 = await reader.read();
-                done = result2.done;
-                if (result2.value) chunks.push(result2.value);
-              }
-              const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-              const result = new Uint8Array(totalLength);
-              let offset = 0;
-              for (const chunk of chunks) {
-                result.set(chunk, offset);
-                offset += chunk.length;
-              }
-              return result.buffer;
+              return await runStreamTransform(buffer, () => new CompressionStream("deflate"));
             } catch {
-              return buffer;
+              return toLxBuffer(toBytes(buffer));
             }
           }
         }
@@ -10958,22 +11012,23 @@ self.window=self;self.global=self;
     hardenGlobalScope();
     exposeNodeLikeGlobals();
     globalThis.lx = createLxApi(scriptInfo);
-    const sandboxScript = `
-    const globalThisRef = globalThis;
-    const lx = globalThis.lx;
-    ${script}
-    export {};
-  `;
+    // 直接以经典全局脚本模式执行原始脚本（对齐真 LX Node vm 上下文：允许脚本内声明 const lx = globalThis.lx 及非严格写法）
     const scriptUrl = URL.createObjectURL(
-      new Blob([sandboxScript], {
+      new Blob([String(script || "")], {
         type: "text/javascript"
       })
     );
     try {
-      await import(
-        /* @vite-ignore */
-        scriptUrl
-      );
+      try {
+        importScripts(scriptUrl);
+      } catch (classicErr) {
+        // 若脚本本身使用了 ESM export/import 语法，自动回退动态 import()
+        if (classicErr instanceof SyntaxError && /export|import/i.test(classicErr.message)) {
+          await import(/* @vite-ignore */ scriptUrl);
+        } else {
+          throw classicErr;
+        }
+      }
     } finally {
       URL.revokeObjectURL(scriptUrl);
     }

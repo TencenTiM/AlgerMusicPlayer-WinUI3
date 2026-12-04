@@ -161,8 +161,11 @@ public sealed partial class MainWindow : Window
         // 后台错峰预热已导入洛雪脚本，确保进入「第三方音源」专区时即时识别各脚本能力并消除冷启动延迟
         App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>()
             .PreWarmScripts(ViewModel.LxScriptsList);
+        App.Services.GetRequiredService<Services.Unblock.UnblockMusicService>()
+            .SourceLatenciesChanged += OnSourceLatenciesChanged;
         _isInitialized = true;
         BindSidebarPlatformLogos();
+        InitializeNavCapsule();
         PlayEntranceAnimation(DiscoverHomeView, 0, 22, 340);
     }
 
@@ -3668,6 +3671,7 @@ public sealed partial class MainWindow : Window
     private void OnOpenLxScriptsManagerClick(object sender, RoutedEventArgs e)
     {
         SyncLxScriptsPrimaryState();
+        SyncLxScriptsDiagnosticsFromHost();
         SyncMusicSourceCardsUi();
         SwitchMusicSourceModalTab(ViewModel.CurrentSection == "BuiltInSources" ? "sources" : "lxMusic");
         MusicSourcesModalOverlay.Visibility = Visibility.Visible;
@@ -3737,6 +3741,12 @@ public sealed partial class MainWindow : Window
     private string _selectedBuiltInSourceTab = "builtin_all";
     private string _importedCatalogKey = "tx";
     private string _builtInCatalogKey = "tx";
+    private CancellationTokenSource? _thirdPartyLatencyCts;
+    private bool _isTestingThirdPartyLatency;
+    private bool _hasAutoTestedThirdPartyLatency;
+    private int? _customApiLatencyMs;
+    private bool _isTestingCustomApiLatency;
+    private string _customApiStatusDetail = string.Empty;
 
     private static readonly (string Key, string Label)[] SourceHubCatalogPlatforms =
     {
@@ -3801,10 +3811,23 @@ public sealed partial class MainWindow : Window
             _thirdPartyViewMode = "playlists";
         }
 
+        if (mode == "imported")
+        {
+            SyncLxScriptsDiagnosticsFromHost();
+        }
+
         RebuildSourceHubTabsUi();
         RebuildSourceHubCatalogButtonsUi();
         RefreshSourceHubHeaderUi();
         SyncThirdPartyViewModeUi();
+
+        // 首次进入第三方音源专区时自动后台测速一次，方便直接挑选最快音源
+        if (mode == "imported" && !_hasAutoTestedThirdPartyLatency && !_isTestingThirdPartyLatency &&
+            (ViewModel.LxScriptsList.Count > 0 || !string.IsNullOrWhiteSpace(ViewModel.Config.Settings.CustomUnblockApiUrl)))
+        {
+            _hasAutoTestedThirdPartyLatency = true;
+            _ = RunThirdPartySourcesLatencyTestAsync(userInitiated: false);
+        }
 
         if (_thirdPartyViewMode == "playlists")
         {
@@ -3839,10 +3862,21 @@ public sealed partial class MainWindow : Window
 
         if (isBuiltIn)
         {
+            var unblock = App.Services.GetRequiredService<Services.Unblock.UnblockMusicService>();
             foreach (var (key, label) in BuiltInSourceTabs)
             {
                 bool isSelected = string.Equals(_selectedBuiltInSourceTab, key, StringComparison.OrdinalIgnoreCase);
-                AddSourceHubTabButton(key, label, isSelected, null);
+                var snap = key == "builtin_all" ? null : unblock.GetSourceLatency(key);
+                int? latMs = snap != null ? (snap.IsAvailable ? snap.LatencyMs : -1) : null;
+                string badge = FormatLatencyBadgeText(_isProbingAllSourcesLatency && key != "builtin_all", latMs);
+                AddSourceHubTabButton(
+                    key,
+                    label,
+                    isSelected,
+                    snap?.Detail,
+                    _isProbingAllSourcesLatency && key != "builtin_all",
+                    latMs,
+                    badge);
             }
             return;
         }
@@ -3857,6 +3891,13 @@ public sealed partial class MainWindow : Window
         var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
         foreach (var script in ViewModel.LxScriptsList)
         {
+            var (_, diagMs, diagErr) = host.GetScriptDiagnostics(script.Id);
+            if (!script.IsTestingLatency && !script.LatencyMs.HasValue && diagMs.HasValue)
+            {
+                script.LatencyMs = diagMs;
+                if (!string.IsNullOrWhiteSpace(diagErr)) script.StatusDetail = diagErr;
+            }
+
             string key = $"lx:{script.Id}";
             string ver = string.IsNullOrWhiteSpace(script.Version) ? "" : $" v{script.Version}";
             string label = script.Enabled ? script.Name : $"{script.Name} (未启用)";
@@ -3864,6 +3905,10 @@ public sealed partial class MainWindow : Window
             var summaryParts = new List<string>();
             if (platforms.Count > 0) summaryParts.Add("支持 " + string.Join("/", platforms));
             if (!string.IsNullOrWhiteSpace(qualitySummary)) summaryParts.Add(qualitySummary);
+            if (script.IsTestingLatency || script.LatencyMs.HasValue)
+            {
+                summaryParts.Add(script.LatencyTooltipText);
+            }
             string summary = string.Join(" · ", summaryParts);
             string tooltip = string.IsNullOrWhiteSpace(summary)
                 ? $"{script.Name}{ver}"
@@ -3872,25 +3917,101 @@ public sealed partial class MainWindow : Window
                 key,
                 label,
                 string.Equals(_selectedImportedSourceTab, key, StringComparison.OrdinalIgnoreCase),
-                tooltip);
+                tooltip,
+                script.IsTestingLatency,
+                script.LatencyMs,
+                script.LatencyBadgeText);
         }
 
         if (!string.IsNullOrWhiteSpace(ViewModel.Config.Settings.CustomUnblockApiUrl))
         {
+            string customBadge = FormatLatencyBadgeText(_isTestingCustomApiLatency, _customApiLatencyMs);
+            string customTooltip = string.IsNullOrWhiteSpace(_customApiStatusDetail)
+                ? ViewModel.Config.Settings.CustomUnblockApiUrl
+                : $"{ViewModel.Config.Settings.CustomUnblockApiUrl} · {_customApiStatusDetail}";
             AddSourceHubTabButton(
                 "custom",
                 "自定义 API",
                 string.Equals(_selectedImportedSourceTab, "custom", StringComparison.OrdinalIgnoreCase),
-                ViewModel.Config.Settings.CustomUnblockApiUrl);
+                customTooltip,
+                _isTestingCustomApiLatency,
+                _customApiLatencyMs,
+                customBadge);
         }
     }
 
-    private void AddSourceHubTabButton(string key, string label, bool isSelected, string? tooltip)
+    private void AddSourceHubTabButton(
+        string key,
+        string label,
+        bool isSelected,
+        string? tooltip,
+        bool isTestingLatency = false,
+        int? latencyMs = null,
+        string? latencyBadgeText = null)
     {
         if (SourceHubTabsPanel == null) return;
+
+        object content;
+        if (isTestingLatency || latencyMs.HasValue)
+        {
+            string badgeText = string.IsNullOrWhiteSpace(latencyBadgeText)
+                ? FormatLatencyBadgeText(isTestingLatency, latencyMs)
+                : latencyBadgeText;
+
+            var panel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            panel.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var (dotColor, bgColor, fgColor) = ResolveLatencyColors(isTestingLatency, latencyMs);
+            var badgeBorder = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 1, 6, 1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = new SolidColorBrush(isSelected ? Windows.UI.Color.FromArgb(64, 0, 0, 0) : bgColor)
+            };
+            var badgeRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            badgeRow.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = new SolidColorBrush(dotColor),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            badgeRow.Children.Add(new TextBlock
+            {
+                Text = badgeText,
+                FontSize = 10,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(isSelected ? Windows.UI.Color.FromArgb(255, 255, 255, 255) : fgColor),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            badgeBorder.Child = badgeRow;
+            panel.Children.Add(badgeBorder);
+            content = panel;
+        }
+        else
+        {
+            content = label;
+        }
+
         var btn = new Button
         {
-            Content = label,
+            Content = content,
             Tag = key,
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(12, 5, 12, 5),
@@ -3903,6 +4024,264 @@ public sealed partial class MainWindow : Window
         ApplyDynamicAccentButtonState(btn, isSelected);
         btn.Click += OnSourceHubTabClick;
         SourceHubTabsPanel.Children.Add(btn);
+    }
+
+    private static string FormatLatencyBadgeText(bool isTesting, int? latencyMs) => isTesting
+        ? "测速中..."
+        : latencyMs switch
+        {
+            null => string.Empty,
+            < 0 => "不可用",
+            < 1000 => $"{latencyMs.Value}ms",
+            _ => $"{latencyMs.Value / 1000.0:F1}s"
+        };
+
+    private static (Windows.UI.Color Dot, Windows.UI.Color Bg, Windows.UI.Color Fg) ResolveLatencyColors(bool isTesting, int? latencyMs)
+    {
+        if (isTesting)
+        {
+            return (
+                Windows.UI.Color.FromArgb(255, 148, 163, 184),
+                Windows.UI.Color.FromArgb(30, 148, 163, 184),
+                Windows.UI.Color.FromArgb(255, 148, 163, 184));
+        }
+
+        return latencyMs switch
+        {
+            >= 0 and < 500 => (
+                Windows.UI.Color.FromArgb(255, 74, 222, 128),
+                Windows.UI.Color.FromArgb(34, 34, 197, 94),
+                Windows.UI.Color.FromArgb(255, 34, 197, 94)),
+            >= 500 and < 1500 => (
+                Windows.UI.Color.FromArgb(255, 251, 191, 36),
+                Windows.UI.Color.FromArgb(36, 245, 158, 11),
+                Windows.UI.Color.FromArgb(255, 245, 158, 11)),
+            _ => (
+                Windows.UI.Color.FromArgb(255, 248, 113, 113),
+                Windows.UI.Color.FromArgb(36, 239, 68, 68),
+                Windows.UI.Color.FromArgb(255, 239, 68, 68))
+        };
+    }
+
+    private void SyncLxScriptsDiagnosticsFromHost()
+    {
+        var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        foreach (var script in ViewModel.LxScriptsList)
+        {
+            if (script.IsTestingLatency) continue;
+            var (_, diagMs, diagErr) = host.GetScriptDiagnostics(script.Id);
+            if (diagMs.HasValue)
+            {
+                script.LatencyMs = diagMs;
+                if (!string.IsNullOrWhiteSpace(diagErr))
+                {
+                    script.StatusDetail = diagErr;
+                }
+            }
+        }
+    }
+
+    private void UpdateLatencyTestButtonsState()
+    {
+        bool testing = _isTestingThirdPartyLatency;
+        if (ThirdPartyTestLatencyBtn != null)
+        {
+            ThirdPartyTestLatencyBtn.IsEnabled = !testing;
+        }
+        if (ThirdPartyTestLatencyText != null)
+        {
+            ThirdPartyTestLatencyText.Text = testing ? "测速中..." : "测速";
+        }
+        if (LxScriptsTestLatencyBtn != null)
+        {
+            LxScriptsTestLatencyBtn.IsEnabled = !testing;
+        }
+        if (LxScriptsTestLatencyText != null)
+        {
+            LxScriptsTestLatencyText.Text = testing ? "测速中..." : "测速";
+        }
+    }
+
+    private async void OnTestThirdPartyLatencyClick(object sender, RoutedEventArgs e)
+    {
+        await RunThirdPartySourcesLatencyTestAsync(userInitiated: true);
+    }
+
+    /// <summary>
+    /// 并发检测所有已导入第三方音源（洛雪脚本与自定义 API）的真实解析延迟，并实时回写到胶囊标签与脚本列表
+    /// </summary>
+    private async Task RunThirdPartySourcesLatencyTestAsync(bool userInitiated)
+    {
+        var scripts = ViewModel.LxScriptsList.ToList();
+        var customUrl = ViewModel.Config.Settings.CustomUnblockApiUrl?.Trim() ?? string.Empty;
+        bool hasCustom = !string.IsNullOrWhiteSpace(customUrl);
+
+        if (scripts.Count == 0 && !hasCustom)
+        {
+            if (userInitiated)
+            {
+                ViewModel.StatusToast = "暂未导入第三方音源，请先导入洛雪脚本或配置自定义 API";
+            }
+            return;
+        }
+
+        _thirdPartyLatencyCts?.Cancel();
+        _thirdPartyLatencyCts?.Dispose();
+        _thirdPartyLatencyCts = new CancellationTokenSource();
+        var ct = _thirdPartyLatencyCts.Token;
+
+        _isTestingThirdPartyLatency = true;
+        UpdateLatencyTestButtonsState();
+
+        foreach (var s in scripts)
+        {
+            s.IsTestingLatency = true;
+            s.StatusDetail = "正在检测响应延迟...";
+        }
+        if (hasCustom)
+        {
+            _isTestingCustomApiLatency = true;
+            _customApiStatusDetail = "正在检测响应延迟...";
+        }
+        if (ViewModel.CurrentSection == "ThirdParty")
+        {
+            RebuildSourceHubTabsUi();
+        }
+
+        var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        var results = new List<(string Name, int LatencyMs)>();
+        var resultLock = new object();
+
+        try
+        {
+            var tasks = new List<Task>();
+
+            foreach (var script in scripts)
+            {
+                tasks.Add(Task.Run(async () =>
+                {
+                    var (ok, ms, detail) = await host.TestScriptLatencyAsync(script, ct);
+                    if (ct.IsCancellationRequested) return;
+                    if (ok && ms >= 0)
+                    {
+                        lock (resultLock) results.Add((script.Name, ms));
+                    }
+
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        script.IsTestingLatency = false;
+                        script.LatencyMs = ok ? ms : -1;
+                        script.StatusDetail = detail;
+                        if (ViewModel.CurrentSection == "ThirdParty")
+                        {
+                            RebuildSourceHubTabsUi();
+                        }
+                    });
+                }, ct));
+            }
+
+            if (hasCustom)
+            {
+                tasks.Add(Task.Run(async () =>
+                {
+                    var (ok, ms, detail) = await TestCustomUnblockApiLatencyAsync(customUrl, ct);
+                    if (ct.IsCancellationRequested) return;
+                    if (ok && ms >= 0)
+                    {
+                        lock (resultLock) results.Add(("自定义 API", ms));
+                    }
+
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        _isTestingCustomApiLatency = false;
+                        _customApiLatencyMs = ok ? ms : -1;
+                        _customApiStatusDetail = detail;
+                        if (ViewModel.CurrentSection == "ThirdParty")
+                        {
+                            RebuildSourceHubTabsUi();
+                        }
+                    });
+                }, ct));
+            }
+
+            await Task.WhenAll(tasks);
+
+            if (!ct.IsCancellationRequested && userInitiated)
+            {
+                int total = scripts.Count + (hasCustom ? 1 : 0);
+                if (results.Count > 0)
+                {
+                    var fastest = results.OrderBy(x => x.LatencyMs).First();
+                    ViewModel.StatusToast = $"测速完成：最快「{fastest.Name}」({fastest.LatencyMs}ms)，可用 {results.Count}/{total}";
+                }
+                else
+                {
+                    ViewModel.StatusToast = $"测速完成：当前 0/{total} 个第三方音源可用，请悬停标签查看原因";
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            foreach (var s in scripts)
+            {
+                if (s.IsTestingLatency) s.IsTestingLatency = false;
+            }
+            _isTestingCustomApiLatency = false;
+            _isTestingThirdPartyLatency = false;
+            UpdateLatencyTestButtonsState();
+            if (ViewModel.CurrentSection == "ThirdParty")
+            {
+                RebuildSourceHubTabsUi();
+            }
+        }
+    }
+
+    private async Task<(bool Ok, int LatencyMs, string Detail)> TestCustomUnblockApiLatencyAsync(string template, CancellationToken ct)
+    {
+        try
+        {
+            var quality = ViewModel.Config.Settings.MusicQuality;
+            var url = template
+                .Replace("{id}", "186016")
+                .Replace("${songId}", "186016")
+                .Replace("{level}", quality)
+                .Replace("{quality}", quality)
+                .Replace("{name}", Uri.EscapeDataString("晴天"))
+                .Replace("{artist}", Uri.EscapeDataString("周杰伦"));
+
+            using var testCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            testCts.CancelAfter(TimeSpan.FromSeconds(8));
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            var sw = Stopwatch.StartNew();
+            using var resp = await http.GetAsync(url, testCts.Token);
+            var body = await resp.Content.ReadAsStringAsync(testCts.Token);
+            sw.Stop();
+
+            int ms = (int)Math.Max(1, sw.ElapsedMilliseconds);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (false, -1, $"HTTP {(int)resp.StatusCode}");
+            }
+
+            bool hasUrl = body.TrimStart().StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"url\"", StringComparison.OrdinalIgnoreCase);
+            return hasUrl
+                ? (true, ms, $"解析可用 · 延迟 {ms}ms")
+                : (false, -1, "接口返回内容未包含播放地址");
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, -1, "测速超时");
+        }
+        catch (Exception ex)
+        {
+            return (false, -1, ex.Message);
+        }
     }
 
     private void RebuildSourceHubCatalogButtonsUi()
@@ -3941,6 +4320,12 @@ public sealed partial class MainWindow : Window
         if (ThirdPartyZoneBadgeText != null) ThirdPartyZoneBadgeText.Text = sourceLabel;
         if (ThirdPartyManageLxBtn != null) ThirdPartyManageLxBtn.Visibility = Visibility.Visible;
         if (ThirdPartyManageLxBtnText != null) ThirdPartyManageLxBtnText.Text = isBuiltIn ? "音源开关配置" : "管理导入音源";
+        if (ThirdPartyTestLatencyBtn != null)
+        {
+            bool showTest = !isBuiltIn && (ViewModel.LxScriptsList.Count > 0 || !string.IsNullOrWhiteSpace(ViewModel.Config.Settings.CustomUnblockApiUrl));
+            ThirdPartyTestLatencyBtn.Visibility = showTest ? Visibility.Visible : Visibility.Collapsed;
+            UpdateLatencyTestButtonsState();
+        }
         if (ThirdPartyModeQqMineBtn != null)
         {
             ThirdPartyModeQqMineBtn.Visibility = catalogKey is "tx" or "qq" ? Visibility.Visible : Visibility.Collapsed;
@@ -4096,6 +4481,10 @@ public sealed partial class MainWindow : Window
         if (ThirdPartyManageLxBtn != null)
         {
             ThirdPartyManageLxBtn.Visibility = meta.SupportsLxHint ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (ThirdPartyTestLatencyBtn != null)
+        {
+            ThirdPartyTestLatencyBtn.Visibility = Visibility.Collapsed;
         }
         if (ThirdPartyModeQqMineBtn != null)
         {
@@ -6308,6 +6697,7 @@ public sealed partial class MainWindow : Window
             "⚡ 多源并发自动择优 (推荐)",
             string.IsNullOrWhiteSpace(activeForce));
 
+        var unblockSvc = App.Services.GetRequiredService<Services.Unblock.UnblockMusicService>();
         if (ViewModel.LxScriptsList.Count > 0)
         {
             BottomSourceMenuFlyout.Items.Add(new MenuFlyoutSeparator());
@@ -6322,10 +6712,14 @@ public sealed partial class MainWindow : Window
                 string lxKey = $"lx:{script.Id}";
                 string ver = string.IsNullOrWhiteSpace(script.Version) ? "" : $" v{script.Version}";
                 string stateHint = script.Enabled ? "" : " (未启用)";
+                string lat = !string.IsNullOrWhiteSpace(script.LatencyBadgeText)
+                    ? script.LatencyBadgeText
+                    : Services.Unblock.UnblockMusicService.FormatLatencyShort(unblockSvc.GetSourceLatency(lxKey));
                 AddSourceToggleItem(
                     lxKey,
                     $"{script.Name}{ver}{stateHint}",
-                    string.Equals(activeForce, lxKey, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(activeForce, lxKey, StringComparison.OrdinalIgnoreCase),
+                    string.IsNullOrWhiteSpace(lat) ? null : $"· {lat}");
             }
         }
 
@@ -6356,7 +6750,10 @@ public sealed partial class MainWindow : Window
         {
             bool isChecked = string.Equals(activeForce, key, StringComparison.OrdinalIgnoreCase)
                 || (string.IsNullOrWhiteSpace(activeForce) && string.Equals(resolvedPlatform, key, StringComparison.OrdinalIgnoreCase));
-            AddSourceToggleItem(key, label, isChecked);
+            string lat = key == "custom" && _customApiLatencyMs.HasValue
+                ? FormatLatencyBadgeText(false, _customApiLatencyMs)
+                : Services.Unblock.UnblockMusicService.FormatLatencyShort(unblockSvc.GetSourceLatency(key));
+            AddSourceToggleItem(key, label, isChecked, string.IsNullOrWhiteSpace(lat) ? null : $"· {lat}");
         }
 
         BottomSourceMenuFlyout.Items.Add(new MenuFlyoutSeparator());
@@ -8597,6 +8994,126 @@ public sealed partial class MainWindow : Window
         SelectedSourcesSummaryText.Text = s.EnabledMusicSources.Count > 0
             ? $"已选音源：{string.Join(", ", s.EnabledMusicSources)}"
             : "未选择音源";
+
+        SyncBuiltInSourceCardLatencies();
+    }
+
+    private bool _isProbingAllSourcesLatency;
+
+    private void OnSourceLatenciesChanged()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            SyncBuiltInSourceCardLatencies();
+            if (ViewModel.CurrentSection is "BuiltInSources" or "ThirdParty")
+            {
+                RebuildSourceHubTabsUi();
+            }
+        });
+    }
+
+    private async void OnTestAllSourcesLatencyClick(object sender, RoutedEventArgs e)
+    {
+        if (_isProbingAllSourcesLatency) return;
+        _isProbingAllSourcesLatency = true;
+        if (TestSourcesLatencyBtn != null) TestSourcesLatencyBtn.IsEnabled = false;
+        if (TestSourcesLatencyBtnText != null) TestSourcesLatencyBtnText.Text = "测速中...";
+        foreach (var tb in new[] { SrcSubText_migu, SrcSubText_kugou, SrcSubText_kuwo, SrcSubText_pyncmd, SrcSubText_gdmusic })
+        {
+            if (tb != null) tb.Text = "测速中...";
+        }
+        foreach (var lx in ViewModel.LxScriptsList) lx.IsTestingLatency = true;
+        if (ViewModel.CurrentSection == "BuiltInSources") RebuildSourceHubTabsUi();
+
+        try
+        {
+            var unblock = App.Services.GetRequiredService<Services.Unblock.UnblockMusicService>();
+            await unblock.ProbeAllSourcesLatencyAsync();
+            ViewModel.StatusToast = "已完成全部音源延迟测速";
+        }
+        catch (Exception ex)
+        {
+            ViewModel.StatusToast = $"测速异常：{ex.Message}";
+        }
+        finally
+        {
+            foreach (var lx in ViewModel.LxScriptsList) lx.IsTestingLatency = false;
+            _isProbingAllSourcesLatency = false;
+            if (TestSourcesLatencyBtn != null) TestSourcesLatencyBtn.IsEnabled = true;
+            if (TestSourcesLatencyBtnText != null) TestSourcesLatencyBtnText.Text = "全部测速";
+            SyncBuiltInSourceCardLatencies();
+            RefreshSourceHubIfVisible();
+        }
+    }
+
+    private void SyncBuiltInSourceCardLatencies()
+    {
+        var unblock = App.Services.GetRequiredService<Services.Unblock.UnblockMusicService>();
+
+        void ApplyCard(TextBlock? tb, Border? card, string key, string? prefix = null, string emptyFallback = "待测速")
+        {
+            if (tb == null) return;
+            var snap = unblock.GetSourceLatency(key);
+            if (snap == null)
+            {
+                if (!_isProbingAllSourcesLatency)
+                {
+                    tb.Text = string.IsNullOrWhiteSpace(prefix) ? emptyFallback : prefix;
+                    tb.ClearValue(TextBlock.ForegroundProperty);
+                }
+                return;
+            }
+            int latVal = snap.IsAvailable ? snap.LatencyMs : -1;
+            string latText = Services.Unblock.UnblockMusicService.FormatLatencyShort(snap);
+            tb.Text = string.IsNullOrWhiteSpace(prefix) ? latText : $"{prefix} · {latText}";
+            var (_, _, fg) = ResolveLatencyColors(false, latVal);
+            tb.Foreground = new SolidColorBrush(fg);
+            if (card != null && !string.IsNullOrWhiteSpace(snap.Detail))
+            {
+                ToolTipService.SetToolTip(card, snap.Detail);
+            }
+        }
+
+        ApplyCard(SrcSubText_migu, SrcCard_migu, "migu");
+        ApplyCard(SrcSubText_kugou, SrcCard_kugou, "kugou");
+        ApplyCard(SrcSubText_kuwo, SrcCard_kuwo, "kuwo");
+        ApplyCard(SrcSubText_pyncmd, SrcCard_pyncmd, "pyncmd");
+        ApplyCard(SrcSubText_gdmusic, SrcCard_gdmusic, "gdmusic");
+
+        var s = ViewModel.Config.Settings;
+        if (!string.IsNullOrWhiteSpace(s.CustomUnblockApiUrl))
+        {
+            if (_customApiLatencyMs.HasValue)
+            {
+                string cLat = FormatLatencyBadgeText(false, _customApiLatencyMs);
+                SrcSubText_custom.Text = $"已导入 · {cLat}";
+                var (_, _, fg) = ResolveLatencyColors(false, _customApiLatencyMs);
+                SrcSubText_custom.Foreground = new SolidColorBrush(fg);
+            }
+            else
+            {
+                ApplyCard(SrcSubText_custom, SrcCard_custom, "custom", "已导入");
+            }
+        }
+
+        var enabledLxList = ViewModel.LxScriptsList.Where(x => x.Enabled).ToList();
+        var activeLx = enabledLxList.FirstOrDefault(x => x.Id == s.ActiveLxMusicApiId) ?? enabledLxList.FirstOrDefault();
+        if (activeLx != null)
+        {
+            string lxPrefix = enabledLxList.Count > 1 ? $"{activeLx.Name} 等 {enabledLxList.Count} 个" : activeLx.Name;
+            ApplyCard(SrcSubText_lxMusic, SrcCard_lxMusic, "lxmusic", lxPrefix);
+        }
+
+        foreach (var lx in ViewModel.LxScriptsList)
+        {
+            if (lx.IsTestingLatency) continue;
+            var snap = unblock.GetSourceLatency($"lx:{lx.Id}");
+            if (snap != null)
+            {
+                lx.LatencyMs = snap.IsAvailable ? snap.LatencyMs : -1;
+                lx.StatusDetail = snap.Detail;
+            }
+        }
     }
 
     private void UpdateSingleMusicSourceCard(
@@ -8781,6 +9298,8 @@ public sealed partial class MainWindow : Window
     private async void OnSaveCustomUnblockUrlClick(object sender, RoutedEventArgs e)
     {
         ViewModel.Config.Settings.CustomUnblockApiUrl = CustomUnblockUrlBox.Text.Trim();
+        _customApiLatencyMs = null;
+        _customApiStatusDetail = string.Empty;
         if (!string.IsNullOrWhiteSpace(ViewModel.Config.Settings.CustomUnblockApiUrl) &&
             !ViewModel.Config.Settings.EnabledMusicSources.Any(x => string.Equals(x, "custom", StringComparison.OrdinalIgnoreCase)))
         {
@@ -9256,6 +9775,12 @@ public sealed partial class MainWindow : Window
         ApplyDynamicAccentButtonState(MusicSourceTabSourcesBtn, tab == "sources");
         ApplyDynamicAccentButtonState(MusicSourceTabLxBtn, tab == "lxMusic");
         ApplyDynamicAccentButtonState(MusicSourceTabCustomBtn, tab == "customApi");
+
+        if (tab == "lxMusic")
+        {
+            SyncLxScriptsDiagnosticsFromHost();
+            UpdateLatencyTestButtonsState();
+        }
     }
 
     // --- 模态弹窗 3：Cookie设置 (CookieSettingsModal.vue) ---

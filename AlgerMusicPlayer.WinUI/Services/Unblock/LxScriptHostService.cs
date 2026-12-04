@@ -38,6 +38,8 @@ public sealed class LxScriptHostService : IDisposable
         public JsonElement Sources;
         public bool Initialized;
         public string? LastMusicUrl;
+        public string? LastError;
+        public int? LastLatencyMs;
     }
 
     private readonly ThirdPartyMusicService _thirdPartyService;
@@ -55,14 +57,24 @@ public sealed class LxScriptHostService : IDisposable
     public LxScriptHostService(ThirdPartyMusicService thirdPartyService)
     {
         _thirdPartyService = thirdPartyService;
+        // 落雪脚本代理专用 HttpClient：禁用全局 Cookie 容器避免污染脚本显式 Cookie，关闭自动重定向改由代码安全跟随（支持 HTTPS->HTTP），并兼容部分公益源不完整证书链
         _httpClient = new HttpClient(new HttpClientHandler
         {
             AutomaticDecompression = global::System.Net.DecompressionMethods.All,
-            AllowAutoRedirect = true
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
         })
         {
             Timeout = TimeSpan.FromSeconds(30)
         };
+    }
+
+    public (bool Initialized, int? LatencyMs, string? LastError) GetScriptDiagnostics(string scriptId)
+    {
+        if (string.IsNullOrWhiteSpace(scriptId) || !_runners.TryGetValue(scriptId, out var st))
+            return (false, null, null);
+        return (st.Initialized, st.LastLatencyMs, st.LastError);
     }
 
     public void RemoveScriptRunner(string scriptId)
@@ -249,7 +261,7 @@ public sealed class LxScriptHostService : IDisposable
     public (IReadOnlyList<string> SupportedPlatforms, string QualitySummary) GetScriptCapabilitiesSummary(LxScriptItem script)
     {
         string[] knownPlatforms = ["tx", "kg", "kw", "mg", "wy"];
-        string[] knownQualities = ["flac24bit", "flac", "320k", "128k"];
+        string[] knownQualities = ["master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k"];
         var platforms = new List<string>();
         var qualities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -304,13 +316,15 @@ public sealed class LxScriptHostService : IDisposable
             platforms.AddRange(["tx", "wy", "kg", "kw", "mg"]);
         }
 
-        string qualitySummary = qualities.Contains("flac24bit")
-            ? "最高 24bit Hi-Res / FLAC"
-            : (qualities.Contains("flac")
-                ? "最高无损 FLAC / 320k"
-                : (qualities.Contains("320k")
-                    ? "最高极高 320k"
-                    : "Hi-Res / FLAC / 320k"));
+        string qualitySummary = qualities.Contains("master")
+            ? "最高母带 / Hi-Res / FLAC"
+            : (qualities.Contains("flac24bit") || qualities.Contains("hires")
+                ? "最高 24bit Hi-Res / FLAC"
+                : (qualities.Contains("flac")
+                    ? "最高无损 FLAC / 320k"
+                    : (qualities.Contains("320k")
+                        ? "最高极高 320k"
+                        : "Hi-Res / FLAC / 320k")));
 
         return (platforms, qualitySummary);
     }
@@ -377,13 +391,13 @@ public sealed class LxScriptHostService : IDisposable
 
             int score = 0;
             if (key == nativeLxSource) score += 100;
-            if (HasArrayValue(cfg, "qualitys", "flac24bit")) score += 30;
+            if (HasArrayValue(cfg, "qualitys", "master") || HasArrayValue(cfg, "qualitys", "flac24bit") || HasArrayValue(cfg, "qualitys", "hires")) score += 30;
             else if (HasArrayValue(cfg, "qualitys", "flac")) score += 20;
             else if (HasArrayValue(cfg, "qualitys", "320k")) score += 10;
 
             // 普通网易云歌曲若脚本本身对 wy 支持无损，无需跨平台搜歌，小幅优先
             if (nativeLxSource == "wy" && key == "wy" &&
-                (HasArrayValue(cfg, "qualitys", "flac") || HasArrayValue(cfg, "qualitys", "flac24bit")))
+                (HasArrayValue(cfg, "qualitys", "flac") || HasArrayValue(cfg, "qualitys", "flac24bit") || HasArrayValue(cfg, "qualitys", "hires") || HasArrayValue(cfg, "qualitys", "master")))
             {
                 score += 15;
             }
@@ -413,6 +427,9 @@ public sealed class LxScriptHostService : IDisposable
                 if (string.IsNullOrWhiteSpace(url)) continue;
 
                 bool gotLossless = quality.StartsWith("flac", StringComparison.OrdinalIgnoreCase) ||
+                                   quality.Equals("hires", StringComparison.OrdinalIgnoreCase) ||
+                                   quality.Equals("master", StringComparison.OrdinalIgnoreCase) ||
+                                   quality.StartsWith("atmos", StringComparison.OrdinalIgnoreCase) ||
                                    url.Contains(".flac", StringComparison.OrdinalIgnoreCase);
                 if (!wantsLossless || gotLossless)
                 {
@@ -444,10 +461,15 @@ public sealed class LxScriptHostService : IDisposable
         JsonElement result;
         try
         {
+            var sw = global::System.Diagnostics.Stopwatch.StartNew();
             result = await InvokeAsync(scriptId, payload, ct);
+            sw.Stop();
+            state.LastLatencyMs = (int)Math.Max(1, sw.ElapsedMilliseconds);
+            state.LastError = null;
         }
-        catch
+        catch (Exception ex)
         {
+            state.LastError = ex.Message;
             return null;
         }
 
@@ -470,8 +492,9 @@ public sealed class LxScriptHostService : IDisposable
     {
         string[] order = preferQuality switch
         {
-            "flac24bit" => ["flac24bit", "flac", "320k", "128k"],
-            "flac" => ["flac", "320k", "128k"],
+            "master" => ["master", "flac24bit", "hires", "flac", "320k", "128k"],
+            "flac24bit" or "hires" => ["flac24bit", "hires", "master", "flac", "320k", "128k"],
+            "flac" => ["flac", "flac24bit", "hires", "320k", "128k"],
             "320k" => ["320k", "128k"],
             _ => ["128k"]
         };
@@ -490,7 +513,7 @@ public sealed class LxScriptHostService : IDisposable
 
         if (result.Count == 0)
         {
-            var anySupported = new[] { "flac24bit", "flac", "320k", "128k" }
+            var anySupported = new[] { "master", "flac24bit", "hires", "flac", "320k", "128k" }
                 .FirstOrDefault(q => HasArrayValue(srcCfg, "qualitys", q));
             if (anySupported != null) result.Add(anySupported);
         }
@@ -600,6 +623,16 @@ public sealed class LxScriptHostService : IDisposable
             if (state.Initialized) return state;
             if (state.InitTcs == null)
             {
+                var homepage = script.Homepage;
+                if (string.IsNullOrWhiteSpace(homepage))
+                {
+                    var hm = global::System.Text.RegularExpressions.Regex.Match(
+                        script.ScriptContent[..Math.Min(script.ScriptContent.Length, 2048)],
+                        @"@homepage\s+([^\r\n\*]+)",
+                        global::System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (hm.Success) homepage = hm.Groups[1].Value.Trim();
+                }
+                state.LastError = null;
                 state.InitTcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var msg = new JsonObject
                 {
@@ -612,7 +645,7 @@ public sealed class LxScriptHostService : IDisposable
                         ["description"] = script.Description,
                         ["version"] = script.Version,
                         ["author"] = script.Author,
-                        ["homepage"] = "",
+                        ["homepage"] = homepage ?? "",
                         ["rawScript"] = script.ScriptContent
                     }
                 };
@@ -627,17 +660,99 @@ public sealed class LxScriptHostService : IDisposable
 
         try
         {
-            // 脚本需在 10 秒内调用 lx.send('inited')
-            var sources = await initTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            // 部分脚本初始化会先联网校验更新/密钥，放宽至 15 秒
+            var sources = await initTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
             state.Sources = sources;
             state.Initialized = true;
+            state.LastError = null;
             return state;
         }
-        catch
+        catch (Exception ex)
         {
-            // 初始化失败则重置，允许下次重试
+            // 初始化失败则记录原因并重置，允许下次重试
+            state.LastError = ex is TimeoutException ? "脚本初始化超时（未调用 inited）" : ex.Message;
             state.InitTcs = null;
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 对指定落雪脚本进行端到端连通性与延迟测速（初始化 + 试解析一首公开测试曲目）
+    /// </summary>
+    public async Task<(bool Ok, int LatencyMs, string Detail)> TestScriptLatencyAsync(LxScriptItem script, CancellationToken ct)
+    {
+        if (script == null || string.IsNullOrWhiteSpace(script.ScriptContent))
+            return (false, -1, "脚本内容为空");
+
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var testCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            testCts.CancelAfter(TimeSpan.FromSeconds(12));
+
+            var state = await EnsureInitializedAsync(script, testCts.Token);
+            if (state == null || state.Sources.ValueKind != JsonValueKind.Object)
+            {
+                var err = _runners.TryGetValue(script.Id, out var failedSt) && !string.IsNullOrWhiteSpace(failedSt.LastError)
+                    ? failedSt.LastError!
+                    : "脚本初始化失败";
+                return (false, -1, err);
+            }
+
+            // 构造通用公开测试曲目（晴天 - 周杰伦），带有网易云/QQ/酷我常用原生标识以便零搜索直接测速
+            var probeSong = new SongItem
+            {
+                Id = "186016",
+                Name = "晴天",
+                Artists = [new ArtistItem { Name = "周杰伦" }],
+                Album = new AlbumItem { Name = "叶惠美" },
+                DurationMs = 269000,
+                Source = "netease",
+                QqSongMid = "0039MnYb0qxYhV",
+                QqSongId = 97773,
+                KuwoRid = "228908"
+            };
+
+            // 仅计时实际请求阶段，避免把首次 Worker 启动耗时算作网络延迟
+            sw.Restart();
+            string? resolvedUrl = null;
+            foreach (var srcKey in new[] { "tx", "wy", "kw", "kg", "mg" })
+            {
+                if (!state.Sources.TryGetProperty(srcKey, out var cfg) || !HasArrayValue(cfg, "actions", "musicUrl"))
+                    continue;
+                if (srcKey is "kg" or "mg")
+                {
+                    if (!await _thirdPartyService.EnsurePlatformMetaAsync(probeSong, srcKey, testCts.Token))
+                        continue;
+                }
+                var q = new[] { "320k", "128k", "flac", "flac24bit", "hires" }
+                    .FirstOrDefault(x => HasArrayValue(cfg, "qualitys", x)) ?? "128k";
+                resolvedUrl = await InvokeMusicUrlOnceAsync(script.Id, state, probeSong, srcKey, q, testCts.Token);
+                if (!string.IsNullOrWhiteSpace(resolvedUrl)) break;
+            }
+            sw.Stop();
+
+            if (!string.IsNullOrWhiteSpace(resolvedUrl))
+            {
+                int ms = (int)Math.Max(1, sw.ElapsedMilliseconds);
+                state.LastLatencyMs = ms;
+                state.LastError = null;
+                return (true, ms, $"解析可用 · 延迟 {ms}ms");
+            }
+
+            var detail = !string.IsNullOrWhiteSpace(state.LastError)
+                ? state.LastError!
+                : "脚本已初始化，但未返回有效播放地址（可能接口失效或需鉴权）";
+            state.LastLatencyMs = -1;
+            return (false, -1, detail);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, -1, "测速超时");
+        }
+        catch (Exception ex)
+        {
+            return (false, -1, ex.Message);
         }
     }
 
@@ -744,8 +859,24 @@ public sealed class LxScriptHostService : IDisposable
             case "initialized":
                 if (_runners.TryGetValue(scriptId, out var st1) && root.TryGetProperty("data", out var data))
                 {
-                    var sources = data.TryGetProperty("sources", out var src) ? src.Clone() : default;
-                    st1.InitTcs?.TrySetResult(sources);
+                    // 兼容脚本发送 { status: false, message: "..." } 主动宣告初始化失败
+                    if (data.ValueKind == JsonValueKind.Object &&
+                        data.TryGetProperty("status", out var statusEl) &&
+                        statusEl.ValueKind == JsonValueKind.False)
+                    {
+                        var failMsg = data.TryGetProperty("message", out var fm) && fm.ValueKind == JsonValueKind.String
+                            ? fm.GetString()
+                            : "脚本返回初始化失败 (status=false)";
+                        st1.LastError = failMsg;
+                        st1.InitTcs?.TrySetException(new InvalidOperationException(failMsg));
+                    }
+                    else
+                    {
+                        var sources = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sources", out var src)
+                            ? src.Clone()
+                            : default;
+                        st1.InitTcs?.TrySetResult(sources);
+                    }
                 }
                 break;
 
@@ -753,6 +884,7 @@ public sealed class LxScriptHostService : IDisposable
                 if (_runners.TryGetValue(scriptId, out var st2))
                 {
                     var msg = root.TryGetProperty("message", out var m) ? m.GetString() : "脚本错误";
+                    st2.LastError = msg;
                     st2.InitTcs?.TrySetException(new InvalidOperationException(msg));
                 }
                 break;
@@ -779,7 +911,7 @@ public sealed class LxScriptHostService : IDisposable
     }
 
     /// <summary>
-    /// 代理脚本发起的 lx.request 网络请求
+    /// 代理脚本发起的 lx.request 网络请求（对齐真 LX needle 行为：默认 lx-music-request UA、Cookie 透传、支持跨协议重定向）
     /// </summary>
     private async Task HandleHttpRequestAsync(string scriptId, JsonElement msg)
     {
@@ -796,112 +928,209 @@ public sealed class LxScriptHostService : IDisposable
 
         try
         {
-            var method = GetStr(options, "method")?.ToUpperInvariant() ?? "GET";
-            var timeoutMs = options.ValueKind == JsonValueKind.Object && options.TryGetProperty("timeout", out var to) && to.TryGetInt32(out var tv) ? tv : 15000;
-
-            using var req = new HttpRequestMessage(new HttpMethod(method), url);
-            string? contentType = null;
-
-            if (options.ValueKind == JsonValueKind.Object && options.TryGetProperty("headers", out var headers) && headers.ValueKind == JsonValueKind.Object)
+            var methodStr = GetStr(options, "method")?.ToUpperInvariant() ?? "GET";
+            int timeoutMs = 15000;
+            if (options.ValueKind == JsonValueKind.Object && options.TryGetProperty("timeout", out var to))
             {
-                foreach (var h in headers.EnumerateObject())
+                if (to.ValueKind == JsonValueKind.Number && to.TryGetInt32(out var tv)) timeoutMs = tv;
+                else if (to.ValueKind == JsonValueKind.String && int.TryParse(to.GetString(), out var sv)) timeoutMs = sv;
+            }
+
+            int followMax = 5;
+            if (options.ValueKind == JsonValueKind.Object && options.TryGetProperty("follow_max", out var fm) &&
+                fm.ValueKind == JsonValueKind.Number && fm.TryGetInt32(out var fmv))
+            {
+                followMax = Math.Clamp(fmv, 0, 10);
+            }
+
+            bool isInitializing = _runners.TryGetValue(scriptId, out var runnerState) && !runnerState.Initialized;
+            int maxTimeout = isInitializing ? 15000 : 12000;
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 1000, maxTimeout)));
+
+            HttpRequestMessage BuildRequest(string targetUrl, HttpMethod httpMethod, bool includeBody)
+            {
+                var req = new HttpRequestMessage(httpMethod, targetUrl);
+                string? contentType = null;
+
+                if (options.ValueKind == JsonValueKind.Object && options.TryGetProperty("headers", out var headers) && headers.ValueKind == JsonValueKind.Object)
                 {
-                    var val = h.Value.ValueKind == JsonValueKind.String ? h.Value.GetString() ?? "" : h.Value.GetRawText();
-                    if (h.Name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) { contentType = val; continue; }
-                    req.Headers.TryAddWithoutValidation(h.Name, val);
+                    foreach (var h in headers.EnumerateObject())
+                    {
+                        var val = h.Value.ValueKind == JsonValueKind.String ? h.Value.GetString() ?? "" : h.Value.GetRawText();
+                        if (h.Name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) { contentType = val; continue; }
+                        if (h.Name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            h.Name.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
+                        req.Headers.TryAddWithoutValidation(h.Name, val);
+                    }
                 }
-            }
-            if (!req.Headers.Contains("User-Agent"))
-            {
-                req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) lx-music-desktop/2.8.0 Chrome/120 Safari/537.36");
-            }
-
-            if (options.ValueKind == JsonValueKind.Object)
-            {
-                if (options.TryGetProperty("body", out var body) && body.ValueKind != JsonValueKind.Null && body.ValueKind != JsonValueKind.Undefined)
+                if (!req.Headers.Contains("User-Agent"))
                 {
-                    var text = body.ValueKind == JsonValueKind.String ? body.GetString() ?? "" : body.GetRawText();
-                    req.Content = new StringContent(text, Encoding.UTF8);
-                    req.Content.Headers.ContentType = global::System.Net.Http.Headers.MediaTypeHeaderValue.Parse(
-                        contentType ?? (body.ValueKind == JsonValueKind.String ? "text/plain" : "application/json"));
+                    req.Headers.TryAddWithoutValidation("User-Agent", "lx-music-request/2.0.0");
                 }
-                else if (options.TryGetProperty("form", out var form) && form.ValueKind == JsonValueKind.Object)
+
+                if (includeBody && options.ValueKind == JsonValueKind.Object)
                 {
-                    req.Content = new FormUrlEncodedContent(form.EnumerateObject()
-                        .Select(p => new KeyValuePair<string, string>(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText())));
+                    if (options.TryGetProperty("body", out var body) && body.ValueKind != JsonValueKind.Null && body.ValueKind != JsonValueKind.Undefined)
+                    {
+                        var text = body.ValueKind == JsonValueKind.String ? body.GetString() ?? "" : body.GetRawText();
+                        var fallbackCt = body.ValueKind == JsonValueKind.String ? "text/plain" : "application/json";
+                        req.Content = new StringContent(text, Encoding.UTF8);
+                        if (!string.IsNullOrWhiteSpace(contentType) &&
+                            global::System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var parsedCt))
+                        {
+                            req.Content.Headers.ContentType = parsedCt;
+                        }
+                        else
+                        {
+                            req.Content.Headers.ContentType = new global::System.Net.Http.Headers.MediaTypeHeaderValue(fallbackCt) { CharSet = "utf-8" };
+                        }
+                    }
+                    else if (options.TryGetProperty("form", out var form) && form.ValueKind == JsonValueKind.Object)
+                    {
+                        req.Content = new FormUrlEncodedContent(form.EnumerateObject()
+                            .Select(p => new KeyValuePair<string, string>(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText())));
+                    }
+                    else if (options.TryGetProperty("formData", out var fd) && fd.ValueKind == JsonValueKind.Object)
+                    {
+                        var mp = new MultipartFormDataContent();
+                        foreach (var p in fd.EnumerateObject())
+                            mp.Add(new StringContent(p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText()), p.Name);
+                        req.Content = mp;
+                    }
                 }
-                else if (options.TryGetProperty("formData", out var fd) && fd.ValueKind == JsonValueKind.Object)
+
+                return req;
+            }
+
+            var sw = global::System.Diagnostics.Stopwatch.StartNew();
+            string currentUrl = url;
+            var currentMethod = new HttpMethod(methodStr);
+            bool includeBody = true;
+            HttpResponseMessage? resp = null;
+            try
+            {
+                for (int hop = 0; hop <= followMax; hop++)
                 {
-                    var mp = new MultipartFormDataContent();
-                    foreach (var p in fd.EnumerateObject())
-                        mp.Add(new StringContent(p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText()), p.Name);
-                    req.Content = mp;
+                    using var req = BuildRequest(currentUrl, currentMethod, includeBody);
+                    resp?.Dispose();
+                    resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+
+                    int code = (int)resp.StatusCode;
+                    if (hop < followMax &&
+                        code is 301 or 302 or 303 or 307 or 308 &&
+                        resp.Headers.Location != null)
+                    {
+                        var nextUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(new Uri(currentUrl), resp.Headers.Location);
+                        currentUrl = nextUri.AbsoluteUri;
+                        if (code == 303 || ((code is 301 or 302) && currentMethod == HttpMethod.Post))
+                        {
+                            currentMethod = HttpMethod.Get;
+                            includeBody = false;
+                        }
+                        continue;
+                    }
+                    break;
                 }
+
+                var raw = await resp!.Content.ReadAsStringAsync(cts.Token);
+                sw.Stop();
+                if (_runners.TryGetValue(scriptId, out var stLatency))
+                {
+                    stLatency.LastLatencyMs = (int)Math.Max(1, sw.ElapsedMilliseconds);
+                }
+
+                JsonNode? bodyNode;
+                var trimmed = raw.TrimStart();
+                if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+                {
+                    try { bodyNode = JsonNode.Parse(raw); } catch { bodyNode = JsonValue.Create(raw); }
+                }
+                else
+                {
+                    bodyNode = JsonValue.Create(raw);
+                }
+
+                var headerObj = new JsonObject();
+                foreach (var h in resp.Headers.Concat(resp.Content.Headers))
+                {
+                    if (h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var arr = new JsonArray();
+                        foreach (var v in h.Value) arr.Add(v);
+                        headerObj["set-cookie"] = arr;
+                    }
+                    else
+                    {
+                        headerObj[h.Key.ToLowerInvariant()] = string.Join(", ", h.Value);
+                    }
+                }
+
+                reply["response"] = new JsonObject
+                {
+                    ["statusCode"] = (int)resp.StatusCode,
+                    ["statusMessage"] = resp.ReasonPhrase ?? "",
+                    ["headers"] = headerObj,
+                    ["raw"] = raw,
+                    ["body"] = bodyNode?.DeepClone()
+                };
+                reply["body"] = bodyNode;
             }
-
-            // 脚本请求超时统一封顶 6 秒，避免单个失效接口拖住整场竞速
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 1000, 6000)));
-            using var resp = await _httpClient.SendAsync(req, cts.Token);
-            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
-
-            JsonNode? bodyNode;
-            var trimmed = raw.TrimStart();
-            if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+            finally
             {
-                try { bodyNode = JsonNode.Parse(raw); } catch { bodyNode = JsonValue.Create(raw); }
+                resp?.Dispose();
             }
-            else
-            {
-                bodyNode = JsonValue.Create(raw);
-            }
-
-            // 记录 body.url 作为脚本未返回结果时的后备直链
-            if (bodyNode is JsonObject bo && bo["url"] is JsonValue uv && uv.TryGetValue<string>(out var bu) &&
-                _runners.TryGetValue(scriptId, out var st))
-            {
-                st.LastMusicUrl = bu;
-            }
-
-            var headerObj = new JsonObject();
-            foreach (var h in resp.Headers.Concat(resp.Content.Headers))
-                headerObj[h.Key.ToLowerInvariant()] = string.Join(", ", h.Value);
-
-            reply["response"] = new JsonObject
-            {
-                ["statusCode"] = (int)resp.StatusCode,
-                ["statusMessage"] = resp.ReasonPhrase ?? "",
-                ["headers"] = headerObj,
-                ["body"] = bodyNode?.DeepClone()
-            };
-            reply["body"] = bodyNode;
         }
         catch (Exception ex)
         {
             reply["error"] = ex.Message;
+            if (_runners.TryGetValue(scriptId, out var stErr))
+            {
+                stErr.LastError = $"请求异常: {ex.Message}";
+            }
         }
 
         PostToHost(reply);
     }
 
     /// <summary>
-    /// 若脚本返回的是 API 端点（返回 JSON），继续提取真实音频地址
+    /// 若脚本返回的是 JSON API 端点，则继续提取真实音频地址；对普通 CDN/一次性 Token 媒体直链避免额外请求或误杀
     /// </summary>
     private async Task<string?> ResolveAudioUrlAsync(string url, CancellationToken ct)
     {
         var lower = url.ToLowerInvariant();
-        if (lower.Contains(".flac") || lower.Contains(".mp3") || lower.Contains(".m4a") || lower.Contains(".ogg") || lower.Contains(".aac"))
+        if (lower.Contains(".flac") || lower.Contains(".mp3") || lower.Contains(".m4a") ||
+            lower.Contains(".ogg") || lower.Contains(".aac") || lower.Contains(".wav") ||
+            lower.Contains(".webm") || lower.Contains("music.126.net") || lower.Contains("stream.qqmusic.qq.com") ||
+            lower.Contains("sycdn.kuwo.cn") || lower.Contains("fs.ios.kugou.com") || lower.Contains("m801.") ||
+            lower.Contains("m701.") || lower.Contains("freetyst.nf.migu.cn"))
+        {
             return url;
+        }
 
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(8));
-            using var resp = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-            if (!resp.IsSuccessStatusCode) return null;
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Range = new global::System.Net.Http.Headers.RangeHeaderValue(0, 0);
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+            using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            // 若返回 302 跳转音频流或 403/405（可能需要播放器自定义 Referer），保持乐观直接交给播放器，不误杀
+            if ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Location != null)
+            {
+                var next = resp.Headers.Location.IsAbsoluteUri
+                    ? resp.Headers.Location.AbsoluteUri
+                    : new Uri(new Uri(url), resp.Headers.Location).AbsoluteUri;
+                return next;
+            }
+            if (!resp.IsSuccessStatusCode) return url;
+
             var ctype = resp.Content.Headers.ContentType?.MediaType ?? "";
             if (ctype.StartsWith("audio", StringComparison.OrdinalIgnoreCase) || ctype.Contains("octet-stream")) return url;
 
-            if (ctype.Contains("json") || ctype.StartsWith("text", StringComparison.OrdinalIgnoreCase))
+            if (ctype.Contains("json", StringComparison.OrdinalIgnoreCase))
             {
                 var text = await resp.Content.ReadAsStringAsync(cts.Token);
                 using var doc = JsonDocument.Parse(text);
@@ -930,11 +1159,12 @@ public sealed class LxScriptHostService : IDisposable
         var interval = $"{dur / 60000:00}:{dur % 60000 / 1000:00}";
         var albumName = song.Album?.Name ?? "";
         var albumId = song.Album?.Id > 0 ? song.Album.Id.ToString() : "";
+        var singer = string.Join("、", song.Artists.Select(a => a.Name));
 
         var info = new JsonObject
         {
             ["name"] = song.Name,
-            ["singer"] = string.Join("、", song.Artists.Select(a => a.Name)),
+            ["singer"] = singer,
             ["album"] = albumName,
             ["albumName"] = albumName,
             ["albumId"] = albumId,
@@ -943,19 +1173,33 @@ public sealed class LxScriptHostService : IDisposable
             ["img"] = song.PicUrl ?? ""
         };
 
+        var meta = new JsonObject
+        {
+            ["albumName"] = albumName,
+            ["picUrl"] = song.PicUrl ?? ""
+        };
+
         switch (source)
         {
             case "tx":
-                info["songmid"] = song.QqSongMid ?? "";
-                info["strMediaMid"] = song.QqSongMid ?? "";
+                var txMid = song.QqSongMid ?? "";
+                info["id"] = $"tx_{txMid}";
+                info["songmid"] = txMid;
+                info["strMediaMid"] = txMid;
                 if (song.QqSongId > 0) info["songId"] = song.QqSongId;
+                meta["songId"] = txMid;
+                meta["strMediaMid"] = txMid;
                 break;
 
             case "kg":
                 var activeHash = GetKugouHashForQuality(song, quality, strict: false);
+                info["id"] = $"kg_{activeHash}";
                 info["hash"] = activeHash;
                 info["songmid"] = activeHash;
                 info["albumId"] = song.KugouAlbumId ?? albumId;
+                meta["songId"] = activeHash;
+                meta["hash"] = activeHash;
+                meta["albumId"] = song.KugouAlbumId ?? albumId;
                 var kgTypes = new JsonObject();
                 if (!string.IsNullOrWhiteSpace(song.KugouHash))
                     kgTypes["128k"] = new JsonObject { ["size"] = "", ["hash"] = song.KugouHash };
@@ -969,18 +1213,29 @@ public sealed class LxScriptHostService : IDisposable
                 break;
 
             case "kw":
-                info["songmid"] = song.KuwoRid ?? "";
+                var kwRid = song.KuwoRid ?? "";
+                info["id"] = $"kw_{kwRid}";
+                info["songmid"] = kwRid;
+                meta["songId"] = kwRid;
                 break;
 
             case "mg":
-                info["copyrightId"] = song.MiguCopyrightId ?? "";
-                info["songmid"] = song.MiguCopyrightId ?? "";
-                info["id"] = !string.IsNullOrWhiteSpace(song.MiguContentId) ? song.MiguContentId : (song.MiguCopyrightId ?? "");
+                var mgCid = song.MiguCopyrightId ?? "";
+                var mgId = !string.IsNullOrWhiteSpace(song.MiguContentId) ? song.MiguContentId : mgCid;
+                info["copyrightId"] = mgCid;
+                info["songmid"] = mgCid;
+                info["id"] = mgId;
                 info["lrcUrl"] = song.MiguLrcUrl ?? "";
+                meta["songId"] = mgCid;
+                meta["copyrightId"] = mgCid;
                 break;
 
             default: // wy
+                var wyIdStr = song.NumericId > 0 ? song.NumericId.ToString() : song.Id;
+                info["id"] = $"wy_{wyIdStr}";
                 info["songmid"] = song.NumericId > 0 ? JsonValue.Create(song.NumericId) : JsonValue.Create(song.Id);
+                if (song.NumericId > 0) info["songId"] = song.NumericId;
+                meta["songId"] = song.NumericId > 0 ? JsonValue.Create(song.NumericId) : JsonValue.Create(song.Id);
                 break;
         }
 
@@ -995,6 +1250,9 @@ public sealed class LxScriptHostService : IDisposable
             };
         }
 
+        meta["_qualitys"] = info["_types"]!.DeepClone();
+        info["meta"] = meta;
+
         return info;
     }
 
@@ -1004,7 +1262,7 @@ public sealed class LxScriptHostService : IDisposable
         {
             return quality switch
             {
-                "flac24bit" => song.KugouResHash ?? "",
+                "master" or "hires" or "flac24bit" => song.KugouResHash ?? "",
                 "flac" => song.KugouSqHash ?? "",
                 "320k" => song.Kugou320Hash ?? "",
                 "128k" => song.KugouHash ?? "",
@@ -1014,7 +1272,7 @@ public sealed class LxScriptHostService : IDisposable
 
         return quality switch
         {
-            "flac24bit" => FirstNonEmpty(song.KugouResHash, song.KugouSqHash, song.Kugou320Hash, song.KugouHash),
+            "master" or "hires" or "flac24bit" => FirstNonEmpty(song.KugouResHash, song.KugouSqHash, song.Kugou320Hash, song.KugouHash),
             "flac" => FirstNonEmpty(song.KugouSqHash, song.KugouResHash, song.Kugou320Hash, song.KugouHash),
             "320k" => FirstNonEmpty(song.Kugou320Hash, song.KugouHash, song.KugouSqHash),
             _ => FirstNonEmpty(song.KugouHash, song.Kugou320Hash, song.KugouSqHash)

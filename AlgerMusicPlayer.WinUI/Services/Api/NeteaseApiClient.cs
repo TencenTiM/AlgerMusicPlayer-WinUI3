@@ -1726,14 +1726,19 @@ public class NeteaseApiClient
     }
 
     /// <summary>
-    /// 解析落雪音源 (LX Music) JS 脚本头部元数据（@name / @version / @author / @description）
+    /// 解析落雪音源 (LX Music) JS 脚本头部元数据（@name / @version / @author / @description / @homepage）
     /// </summary>
     public static LxScriptItem ParseLxScriptHeader(string scriptContent, string fallbackName = "落雪自定义音源")
     {
+        // 优先仅在脚本头部注释块中提取元信息，避免误匹配正文字符串里的 @name/@homepage
+        var headerMatch = global::System.Text.RegularExpressions.Regex.Match(
+            scriptContent, @"^\s*/\*[\s\S]*?\*/");
+        var headerScope = headerMatch.Success ? headerMatch.Value : scriptContent[..Math.Min(scriptContent.Length, 2048)];
+
         string ExtractTag(string tag, string def)
         {
             var m = global::System.Text.RegularExpressions.Regex.Match(
-                scriptContent, $@"@{tag}\s+([^\r\n\*]+)", global::System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                headerScope, $@"@{tag}\s+([^\r\n\*]+)", global::System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             return m.Success ? m.Groups[1].Value.Trim() : def;
         }
 
@@ -1744,6 +1749,7 @@ public class NeteaseApiClient
             Version = ExtractTag("version", "1.0.0"),
             Author = ExtractTag("author", "LX Community"),
             Description = ExtractTag("description", "落雪音源脚本"),
+            Homepage = ExtractTag("homepage", string.Empty),
             ScriptContent = scriptContent
         };
     }

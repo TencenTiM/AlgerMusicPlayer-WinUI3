@@ -37,6 +37,123 @@ public class UnblockMusicService
     public long LastResolvedSizeBytes { get; private set; }
     public string LastResolvedSourceName { get; private set; } = string.Empty;
 
+    /// <summary>
+    /// 音源延迟与可用性快照（Key：migu / kugou / kuwo / pyncmd / gdmusic / custom / netease / lx:{scriptId}）
+    /// </summary>
+    public sealed record SourceLatencySnapshot(int LatencyMs, bool IsAvailable, string Detail, DateTime UpdatedAt);
+
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, SourceLatencySnapshot> _sourceLatencies = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 任意音源延迟或状态更新时广播，供 UI 刷新延迟徽章
+    /// </summary>
+    public event Action? SourceLatenciesChanged;
+
+    public SourceLatencySnapshot? GetSourceLatency(string? sourceKey)
+    {
+        if (string.IsNullOrWhiteSpace(sourceKey)) return null;
+        return _sourceLatencies.TryGetValue(sourceKey.Trim(), out var snap) ? snap : null;
+    }
+
+    public static string FormatLatencyShort(SourceLatencySnapshot? snap)
+    {
+        if (snap == null) return string.Empty;
+        if (!snap.IsAvailable || snap.LatencyMs < 0) return "不可用";
+        return snap.LatencyMs < 1000 ? $"{snap.LatencyMs}ms" : $"{snap.LatencyMs / 1000.0:F1}s";
+    }
+
+    private void RecordSourceLatency(string sourceKey, int latencyMs, bool isAvailable, string detail = "")
+    {
+        if (string.IsNullOrWhiteSpace(sourceKey)) return;
+        var norm = sourceKey.Trim().ToLowerInvariant();
+        _sourceLatencies[norm] = new SourceLatencySnapshot(isAvailable ? Math.Max(1, latencyMs) : -1, isAvailable, detail, DateTime.UtcNow);
+        SourceLatenciesChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 并发测速所有自带音源、自定义 API 与已导入洛雪脚本，实时更新延迟快照
+    /// </summary>
+    public async Task ProbeAllSourcesLatencyAsync(CancellationToken ct = default)
+    {
+        var tasks = new List<Task>
+        {
+            ProbeBuiltInEndpointAsync("gdmusic", GdStudioTimeUrl, ct),
+            ProbeBuiltInEndpointAsync("migu", GdStudioTimeUrl, ct),
+            ProbeBuiltInEndpointAsync("pyncmd", "https://api.vkeys.cn/v2/music/netease", ct),
+            ProbeBuiltInEndpointAsync("kuwo", "http://search.kuwo.cn/r.s?client=kt&all=test&pn=0&rn=1&ft=music&encoding=utf8&rformat=json", ct),
+            ProbeBuiltInEndpointAsync("kugou", "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=test&page=1&pagesize=1", ct),
+            ProbeBuiltInEndpointAsync("netease", "https://music.163.com/", ct)
+        };
+
+        var customUrl = _configService.Settings.CustomUnblockApiUrl;
+        if (!string.IsNullOrWhiteSpace(customUrl))
+        {
+            var probeCustom = customUrl
+                .Replace("${songId}", "186016", StringComparison.OrdinalIgnoreCase)
+                .Replace("${name}", "test", StringComparison.OrdinalIgnoreCase)
+                .Replace("${artist}", "", StringComparison.OrdinalIgnoreCase);
+            tasks.Add(ProbeBuiltInEndpointAsync("custom", probeCustom, ct));
+        }
+
+        var scripts = _configService.Settings.LxMusicScripts.ToList();
+        foreach (var script in scripts)
+        {
+            var captured = script;
+            tasks.Add(Task.Run(async () =>
+            {
+                var (ok, ms, detail) = await _lxHost.TestScriptLatencyAsync(captured, ct);
+                RecordSourceLatency($"lx:{captured.Id}", ok ? ms : -1, ok, detail);
+            }, ct));
+        }
+
+        await Task.WhenAll(tasks);
+
+        // 汇总 lxMusic 卡片延迟：取所有已启用脚本中的最小有效延迟
+        var enabledLxSnaps = scripts
+            .Where(x => x.Enabled)
+            .Select(x => GetSourceLatency($"lx:{x.Id}"))
+            .Where(x => x != null)
+            .ToList();
+        var bestLx = enabledLxSnaps.Where(x => x!.IsAvailable && x.LatencyMs >= 0).OrderBy(x => x!.LatencyMs).FirstOrDefault();
+        if (bestLx != null)
+        {
+            RecordSourceLatency("lxmusic", bestLx.LatencyMs, true, bestLx.Detail);
+        }
+        else if (enabledLxSnaps.Count > 0)
+        {
+            RecordSourceLatency("lxmusic", -1, false, enabledLxSnaps[0]!.Detail);
+        }
+    }
+
+    private async Task ProbeBuiltInEndpointAsync(string sourceKey, string probeUrl, CancellationToken ct)
+    {
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var req = new HttpRequestMessage(HttpMethod.Get, probeUrl);
+            if (probeUrl.Contains(GdStudioHost, StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri(GdStudioHomeUrl);
+            }
+            using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            sw.Stop();
+            int code = (int)resp.StatusCode;
+            // 服务端只要正常响应（非 5xx）即认为链路通畅
+            bool ok = code > 0 && code < 500;
+            RecordSourceLatency(sourceKey, (int)sw.ElapsedMilliseconds, ok, ok ? $"HTTP {code} · {sw.ElapsedMilliseconds}ms" : $"HTTP {code}");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            RecordSourceLatency(sourceKey, -1, false, "连接超时 (>5s)");
+        }
+        catch (Exception ex)
+        {
+            RecordSourceLatency(sourceKey, -1, false, ex.Message);
+        }
+    }
+
     public (IReadOnlyList<string> SupportedPlatforms, string QualitySummary) GetScriptCapabilitiesSummary(LxScriptItem script)
         => _lxHost.GetScriptCapabilitiesSummary(script);
 
@@ -533,9 +650,11 @@ public class UnblockMusicService
     {
         var info = new ResolveInfo();
         _resolveInfo.Value = info;
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        var platNorm = platform.ToLowerInvariant();
         try
         {
-            string? url = platform.ToLowerInvariant() switch
+            string? url = platNorm switch
             {
                 "pyncmd" => await TryPyncmdAsync(song, preferLossless, ct, targetQualityLevel),
                 "kuwo" => await TryKuwoAsync(song, preferLossless, ct, targetQualityLevel),
@@ -550,7 +669,10 @@ public class UnblockMusicService
             };
 
             if (string.IsNullOrWhiteSpace(url)) return null;
-            if (!await IsLikelyFullTrackAsync(url, song, ct, info.Size, info.Kbps)) return null;
+            // lxmusic 内部已在脚本竞速回调中执行过完整曲目校验，避免再次发起 Range 探测消耗一次性直链 Token
+            if (platNorm != "lxmusic" && !await IsLikelyFullTrackAsync(url, song, ct, info.Size, info.Kbps)) return null;
+            sw.Stop();
+            RecordSourceLatency(platNorm, (int)sw.ElapsedMilliseconds, true, $"实测解析 {sw.ElapsedMilliseconds}ms");
             return (url, platform, info);
         }
         catch
@@ -595,10 +717,29 @@ public class UnblockMusicService
             {
                 req.Headers.Referrer = new Uri(GdStudioHomeUrl);
             }
+            else if (url.Contains("qqmusic.qq.com", StringComparison.OrdinalIgnoreCase) || url.Contains("y.qq.com", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri("https://y.qq.com/");
+            }
+            else if (url.Contains("bilivideo", StringComparison.OrdinalIgnoreCase) || url.Contains("hdslb", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri("https://www.bilibili.com/");
+            }
+            else if (url.Contains("douyin", StringComparison.OrdinalIgnoreCase) || url.Contains("byte", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri("https://music.douyin.com/");
+            }
             using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
 
-            // 拦截 400 / 401 / 403 / 404 / 5xx 等所有无效状态（如 music-proxy 返回 400 Invalid target URL 或 CDN 403）
-            if ((int)resp.StatusCode >= 400)
+            // 405 / 416 表示服务器不支持 Range=0-0 探测，不能据此误杀合法音频流
+            int statusCode = (int)resp.StatusCode;
+            if (statusCode is 405 or 416)
+            {
+                return true;
+            }
+
+            // 拦截 400 / 401 / 403 / 404 / 5xx 等无效状态（如 music-proxy 返回 400 Invalid target URL 或 CDN 403）
+            if (statusCode >= 400)
             {
                 return false;
             }
@@ -1067,6 +1208,7 @@ public class UnblockMusicService
             ? MapUserQualityToLxQuality(targetQualityLevel)
             : (preferLossless ? "flac24bit" : "320k");
 
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
         var (url, quality, scriptName) = await _lxHost.GetMusicUrlFromScriptsAsync(
             s.LxMusicScripts,
             s.ActiveLxMusicApiId,
@@ -1075,10 +1217,17 @@ public class UnblockMusicService
             u => IsLikelyFullTrackAsync(u, song, ct),
             ct,
             acceptLossyImmediately: allowFastStart);
+        sw.Stop();
 
         if (string.IsNullOrWhiteSpace(url)) return null;
 
         var resolvedName = string.IsNullOrWhiteSpace(scriptName) ? "lxMusic" : scriptName;
+        var matchedScript = s.LxMusicScripts.FirstOrDefault(x => string.Equals(x.Name, scriptName, StringComparison.OrdinalIgnoreCase));
+        if (matchedScript != null)
+        {
+            var (_, scriptLatency, _) = _lxHost.GetScriptDiagnostics(matchedScript.Id);
+            RecordSourceLatency($"lx:{matchedScript.Id}", scriptLatency ?? (int)sw.ElapsedMilliseconds, true, $"实测解析 {scriptLatency ?? (int)sw.ElapsedMilliseconds}ms");
+        }
         SetResolvedInfo(LxQualityToKbps(quality), 0, resolvedName);
         return url;
     }
@@ -1097,14 +1246,28 @@ public class UnblockMusicService
             ? MapUserQualityToLxQuality(targetQualityLevel)
             : (preferLossless ? "flac24bit" : "320k");
 
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
         var (url, quality, scriptName) = await _lxHost.GetMusicUrlFromSingleScriptAsync(
             script,
             song,
             lxPrefer,
             u => IsLikelyFullTrackAsync(u, song, ct),
             ct);
+        sw.Stop();
 
-        if (string.IsNullOrWhiteSpace(url)) return (null, string.Empty);
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                var (_, _, err) = _lxHost.GetScriptDiagnostics(script.Id);
+                RecordSourceLatency($"lx:{script.Id}", -1, false, err ?? "未返回有效地址");
+            }
+            return (null, string.Empty);
+        }
+
+        var (_, diagMs, _) = _lxHost.GetScriptDiagnostics(script.Id);
+        int finalMs = diagMs ?? (int)sw.ElapsedMilliseconds;
+        RecordSourceLatency($"lx:{script.Id}", finalMs, true, $"实测解析 {finalMs}ms");
 
         var resolvedName = string.IsNullOrWhiteSpace(scriptName) ? script.Name : scriptName;
         LastResolvedBitrateKbps = LxQualityToKbps(quality);
@@ -1115,11 +1278,12 @@ public class UnblockMusicService
     }
 
     /// <summary>
-    /// 落雪音质标识换算为码率（flac24bit 视为 Hi-Res）
+    /// 落雪音质标识换算为码率（master / hires / flac24bit 视为 Hi-Res）
     /// </summary>
-    public static int LxQualityToKbps(string quality) => quality switch
+    public static int LxQualityToKbps(string quality) => (quality ?? string.Empty).Trim().ToLowerInvariant() switch
     {
-        "flac24bit" => 2000,
+        "master" or "atmos_plus" or "atmos" => 2400,
+        "flac24bit" or "hires" => 2000,
         "flac" => 999,
         "320k" => 320,
         "128k" => 128,

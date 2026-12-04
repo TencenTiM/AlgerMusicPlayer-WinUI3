@@ -388,6 +388,37 @@
 
         <!-- ==================== 2. 主体区域：WinUI 3 原生 NavigationView + 多视图内容容器 ==================== -->
         <Grid x:Name="MainBodyHostGrid" Grid.Row="1">
+            <Grid.Resources>
+                <ResourceDictionary>
+                    <ResourceDictionary.ThemeDictionaries>
+                        <!-- 侧边栏当前项玻璃胶囊：半透明底 + 上亮下暗的细边高光 + 顶部柔光 -->
+                        <ResourceDictionary x:Key="Default">
+                            <SolidColorBrush x:Key="NavCapsuleFillBrush" Color="#2BFFFFFF" />
+                            <LinearGradientBrush x:Key="NavCapsuleRimBrush" StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#99FFFFFF" Offset="0" />
+                                <GradientStop Color="#14FFFFFF" Offset="0.5" />
+                                <GradientStop Color="#40FFFFFF" Offset="1" />
+                            </LinearGradientBrush>
+                            <LinearGradientBrush x:Key="NavCapsuleSheenBrush" StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#1FFFFFFF" Offset="0" />
+                                <GradientStop Color="#00FFFFFF" Offset="0.6" />
+                            </LinearGradientBrush>
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Light">
+                            <SolidColorBrush x:Key="NavCapsuleFillBrush" Color="#99FFFFFF" />
+                            <LinearGradientBrush x:Key="NavCapsuleRimBrush" StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#F2FFFFFF" Offset="0" />
+                                <GradientStop Color="#33FFFFFF" Offset="0.5" />
+                                <GradientStop Color="#1F000000" Offset="1" />
+                            </LinearGradientBrush>
+                            <LinearGradientBrush x:Key="NavCapsuleSheenBrush" StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#80FFFFFF" Offset="0" />
+                                <GradientStop Color="#00FFFFFF" Offset="0.6" />
+                            </LinearGradientBrush>
+                        </ResourceDictionary>
+                    </ResourceDictionary.ThemeDictionaries>
+                </ResourceDictionary>
+            </Grid.Resources>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -409,6 +440,19 @@
                 RefDispersion="3.2"
                 IsHitTestVisible="False" />
 
+            <!-- 侧边栏当前项玻璃胶囊（位于导航菜单之下，切换时由合成层弹簧动画滑动、拉伸与回弹） -->
+            <Canvas x:Name="NavCapsuleHost" Grid.Column="0" IsHitTestVisible="False">
+                <Border
+                    x:Name="NavSelectionCapsule"
+                    Opacity="0"
+                    CornerRadius="12"
+                    BorderThickness="1"
+                    Background="{ThemeResource NavCapsuleFillBrush}"
+                    BorderBrush="{ThemeResource NavCapsuleRimBrush}">
+                    <Border x:Name="NavSelectionCapsuleSheen" CornerRadius="11" Background="{ThemeResource NavCapsuleSheenBrush}" />
+                </Border>
+            </Canvas>
+
             <NavigationView
                 x:Name="MainNavView"
                 Grid.Column="0"
@@ -425,13 +469,31 @@
                 BackRequested="OnNavViewBackRequested"
                 ItemInvoked="OnMainNavViewItemInvoked">
                 <NavigationView.Resources>
-                    <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
-                    <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
-                    <SolidColorBrush x:Key="NavigationViewTopPaneBackground" Color="Transparent" />
-                    <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
-                    <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
-                    <SolidColorBrush x:Key="NavigationViewItemSeparatorForeground" Color="Transparent" />
-                    <Thickness x:Key="NavigationViewBorderThickness">0</Thickness>
+                    <ResourceDictionary>
+                        <ResourceDictionary.ThemeDictionaries>
+                            <!-- 悬浮反馈：柔和半透明底，按下略收 -->
+                            <ResourceDictionary x:Key="Default">
+                                <SolidColorBrush x:Key="NavigationViewItemBackgroundPointerOver" Color="#14FFFFFF" />
+                                <SolidColorBrush x:Key="NavigationViewItemBackgroundPressed" Color="#0AFFFFFF" />
+                            </ResourceDictionary>
+                            <ResourceDictionary x:Key="Light">
+                                <SolidColorBrush x:Key="NavigationViewItemBackgroundPointerOver" Color="#12000000" />
+                                <SolidColorBrush x:Key="NavigationViewItemBackgroundPressed" Color="#08000000" />
+                            </ResourceDictionary>
+                        </ResourceDictionary.ThemeDictionaries>
+                        <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewTopPaneBackground" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewItemSeparatorForeground" Color="Transparent" />
+                        <!-- 隐藏系统选中竖条与选中底色，由玻璃胶囊替代 -->
+                        <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewItemBackgroundSelectedPointerOver" Color="Transparent" />
+                        <SolidColorBrush x:Key="NavigationViewItemBackgroundSelectedPressed" Color="Transparent" />
+                        <Thickness x:Key="NavigationViewBorderThickness">0</Thickness>
+                    </ResourceDictionary>
                 </NavigationView.Resources>
                 <NavigationView.MenuItems>
                     <NavigationViewItem Content="首       页" Tag="DiscoverHome" IsSelected="True">
@@ -3131,12 +3193,20 @@
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
-                                    <Button x:Name="ThirdPartyManageLxBtn" Grid.Column="1" Click="OnOpenLxScriptsManagerClick" VerticalAlignment="Center">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <FontIcon Glyph="&#xE713;" FontSize="12" />
-                                            <TextBlock x:Name="ThirdPartyManageLxBtnText" Text="管理洛雪脚本" FontSize="12" />
-                                        </StackPanel>
-                                    </Button>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Button x:Name="ThirdPartyTestLatencyBtn" Visibility="Collapsed" Click="OnTestThirdPartyLatencyClick" VerticalAlignment="Center" ToolTipService.ToolTip="检测所有已导入第三方音源的响应延迟">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon x:Name="ThirdPartyTestLatencyIcon" Glyph="&#xE945;" FontSize="12" />
+                                                <TextBlock x:Name="ThirdPartyTestLatencyText" Text="测速" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="ThirdPartyManageLxBtn" Click="OnOpenLxScriptsManagerClick" VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE713;" FontSize="12" />
+                                                <TextBlock x:Name="ThirdPartyManageLxBtnText" Text="管理洛雪脚本" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
                                 </Grid>
 
                                 <!-- 音源专区标签栏 + Tidal/Qobuz/YTMusic 子引擎切换 + 模式切换 + 搜索框 + 分类/榜单胶囊标签 -->
@@ -7614,7 +7684,19 @@
                                         <Grid>
                                             <!-- 子面板 A：音源选择 (1:1 还原 MusicSourceSettings.vue + musicSourceConfig.ts 7 大带彩色圆图标音源卡片) -->
                                             <StackPanel x:Name="MusicSourceModalSourcesPanel" Visibility="Visible" Spacing="10">
-                                                <TextBlock Text="选择音乐解析使用的音源平台" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="2,0,0,0" />
+                                                <Grid ColumnSpacing="8">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="选择音乐解析使用的音源平台" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,0,0" />
+                                                    <Button x:Name="TestSourcesLatencyBtn" Grid.Column="1" Click="OnTestAllSourcesLatencyClick" Style="{StaticResource SecondaryTabButtonStyle}" Padding="10,4" CornerRadius="12" ToolTipService.ToolTip="并发检测内置音源与第三方音源的网络响应延迟">
+                                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                            <FontIcon Glyph="&#xE945;" FontSize="11" />
+                                                            <TextBlock x:Name="TestSourcesLatencyBtnText" Text="全部测速" FontSize="11" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                </Grid>
                                                 <Grid ColumnSpacing="8" RowSpacing="8">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="*" />
@@ -7640,7 +7722,10 @@
                                                                     <Path x:Name="SrcIconPath_migu" Data="M20 3V17C20 19.2091 18.2091 21 16 21C13.7909 21 12 19.2091 12 17C12 14.7909 13.7909 13 16 13C16.7286 13 17.4117 13.1948 18 13.5351V6H9V17C9 19.2091 7.20914 21 5 21C2.79086 21 1 19.2091 1 17C1 14.7909 2.79086 13 5 13C5.72857 13 6.41165 13.1948 7 13.5351V3H20Z" />
                                                                 </Viewbox>
                                                             </Border>
-                                                            <TextBlock Grid.Column="1" Text="migu" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                                <TextBlock Text="migu" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock x:Name="SrcSubText_migu" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
                                                             <Border x:Name="SrcCheckBg_migu" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_migu" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                             </Border>
@@ -7660,7 +7745,10 @@
                                                                     <Path x:Name="SrcIconPath_kugou" Data="M12 13.5351V3H20V6H14V17C14 19.2091 12.2091 21 10 21C7.79086 21 6 19.2091 6 17C6 14.7909 7.79086 13 10 13C10.7286 13 11.4117 13.1948 12 13.5351Z" />
                                                                 </Viewbox>
                                                             </Border>
-                                                            <TextBlock Grid.Column="1" Text="kugou" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                                <TextBlock Text="kugou" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock x:Name="SrcSubText_kugou" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
                                                             <Border x:Name="SrcCheckBg_kugou" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_kugou" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                             </Border>
@@ -7680,7 +7768,10 @@
                                                                     <Path x:Name="SrcIconPath_kuwo" Data="M12 13.5351V3H20V6H14V17C14 19.2091 12.2091 21 10 21C7.79086 21 6 19.2091 6 17C6 14.7909 7.79086 13 10 13C10.7286 13 11.4117 13.1948 12 13.5351Z" />
                                                                 </Viewbox>
                                                             </Border>
-                                                            <TextBlock Grid.Column="1" Text="kuwo" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                                <TextBlock Text="kuwo" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock x:Name="SrcSubText_kuwo" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
                                                             <Border x:Name="SrcCheckBg_kuwo" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_kuwo" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                             </Border>
@@ -7700,7 +7791,10 @@
                                                                     <Path x:Name="SrcIconPath_pyncmd" Data="M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2ZM12.8851 6.22368C11.1695 6.08643 9.48905 7.03978 8.78447 8.61803C7.92332 10.547 8.7899 12.8079 10.7189 13.669C12.1656 14.3149 13.8613 13.6673 14.5072 12.2206C14.9916 11.1355 14.5059 9.86382 13.4208 9.3794C12.607 9.01609 11.6532 9.38037 11.2899 10.1942C11.0649 10.6982 11.2905 11.2889 11.7945 11.5139C12.2985 11.7389 12.8892 11.5133 13.1142 11.0093C13.3071 11.0954 13.4384 11.2897 13.3523 11.4826C12.9217 12.4471 11.7912 12.8788 10.8268 12.4482C9.54077 11.8741 8.96305 10.3669 9.53715 9.08088C10.0255 7.98699 11.2018 7.31965 12.4027 7.41572C14.5964 7.59122 16.2325 9.51171 16.057 11.7054C15.8475 14.3243 13.5542 16.2775 10.9353 16.068C7.81242 15.8182 5.48315 13.0842 5.73298 9.96133C5.87574 8.17684 6.84546 6.6251 8.25042 5.75821L7.20079 4.05703C5.29518 5.23302 3.97985 7.33781 3.78621 9.7583C3.44943 13.9681 6.58939 17.6537 10.7992 17.9905C14.4879 18.2856 17.718 15.5345 18.0131 11.8458C18.2683 8.65501 15.8886 5.86158 12.8851 6.22368Z" />
                                                                 </Viewbox>
                                                             </Border>
-                                                            <TextBlock Grid.Column="1" Text="pyncmd" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                                <TextBlock Text="pyncmd" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock x:Name="SrcSubText_pyncmd" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
                                                             <Border x:Name="SrcCheckBg_pyncmd" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_pyncmd" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                             </Border>
@@ -7720,7 +7814,10 @@
                                                                     <Path x:Name="SrcIconPath_gdmusic" Data="M12.24 10.285V14.4H19.046C18.771 16.15 17.046 19.52 12.24 19.52C8.146 19.52 4.8 16.125 4.8 12C4.8 7.875 8.146 4.48 12.24 4.48C14.573 4.48 16.135 5.475 17.028 6.335L20.284 3.2C18.192 1.245 15.48 0 12.24 0C5.61 0 0.24 5.37 0.24 12C0.24 18.63 5.61 24 12.24 24C19.165 24 23.76 19.13 23.76 12.275C23.76 11.485 23.674 10.885 23.571 10.285H12.24Z" />
                                                                 </Viewbox>
                                                             </Border>
-                                                            <TextBlock Grid.Column="1" Text="gdmusic" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                                <TextBlock Text="gdmusic" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock x:Name="SrcSubText_gdmusic" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
                                                             <Border x:Name="SrcCheckBg_gdmusic" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_gdmusic" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                             </Border>
@@ -7782,12 +7879,20 @@
                                                         <TextBlock Text="已导入的音源脚本" FontSize="12" FontWeight="Medium" />
                                                         <TextBlock Text="优先调用首选脚本，失败或无无损时自动轮询其余已勾选脚本" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                     </StackPanel>
-                                                    <Button HorizontalAlignment="Right" VerticalAlignment="Center" Click="OnImportLocalLxScriptClick" Style="{StaticResource BrandPrimaryButtonStyle}" Padding="12,5" FontSize="12">
-                                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                                            <FontIcon Glyph="&#xE8E5;" FontSize="11" />
-                                                            <TextBlock Text="本地导入" />
-                                                        </StackPanel>
-                                                    </Button>
+                                                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="6">
+                                                        <Button x:Name="LxScriptsTestLatencyBtn" Click="OnTestThirdPartyLatencyClick" Padding="10,5" FontSize="12" ToolTipService.ToolTip="测试所有已导入脚本的连通性与响应延迟">
+                                                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                                                <FontIcon Glyph="&#xE945;" FontSize="11" />
+                                                                <TextBlock x:Name="LxScriptsTestLatencyText" Text="测速" />
+                                                            </StackPanel>
+                                                        </Button>
+                                                        <Button Click="OnImportLocalLxScriptClick" Style="{StaticResource BrandPrimaryButtonStyle}" Padding="12,5" FontSize="12">
+                                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                <FontIcon Glyph="&#xE8E5;" FontSize="11" />
+                                                                <TextBlock Text="本地导入" />
+                                                            </StackPanel>
+                                                        </Button>
+                                                    </StackPanel>
                                                 </Grid>
                                                 <ListView x:Name="LxScriptsListView" MaxHeight="190" SelectionMode="None">
                                                     <ListView.ItemTemplate>
@@ -7810,7 +7915,7 @@
                                                                     ToolTipService.ToolTip="参与多脚本自动轮询" />
                                                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                                                     <StackPanel Orientation="Horizontal" Spacing="6">
-                                                                        <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="200" />
+                                                                        <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="165" />
                                                                         <Border
                                                                             Background="{StaticResource BrandAccentSubtleBrush}"
                                                                             CornerRadius="4"
@@ -7818,6 +7923,15 @@
                                                                             VerticalAlignment="Center"
                                                                             Visibility="{x:Bind PrimaryBadgeVisibility, Mode=OneWay}">
                                                                             <TextBlock Text="首选" FontSize="10" Foreground="{StaticResource BrandAccentBrush}" FontWeight="SemiBold" />
+                                                                        </Border>
+                                                                        <Border
+                                                                            Background="{x:Bind LatencyBadgeBackground, Mode=OneWay}"
+                                                                            CornerRadius="4"
+                                                                            Padding="6,1"
+                                                                            VerticalAlignment="Center"
+                                                                            Visibility="{x:Bind LatencyBadgeVisibility, Mode=OneWay}"
+                                                                            ToolTipService.ToolTip="{x:Bind LatencyTooltipText, Mode=OneWay}">
+                                                                            <TextBlock Text="{x:Bind LatencyBadgeText, Mode=OneWay}" FontSize="10" Foreground="{x:Bind LatencyBadgeForeground, Mode=OneWay}" FontWeight="SemiBold" />
                                                                         </Border>
                                                                     </StackPanel>
                                                                     <TextBlock Text="{x:Bind DisplayMeta}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
