@@ -2714,7 +2714,7 @@ public sealed partial class MainWindow : Window
             e.Handled = true;
             ViewModel.IsFmModeActive = false;
             var playList = ViewModel.FilteredDetailSongs.Count > 0 ? ViewModel.FilteredDetailSongs : ViewModel.DetailSongs;
-            await ViewModel.Player.PlaySongAsync(song, playList, forcePlatform: ViewModel.DetailForceSource);
+            await ViewModel.Player.PlaySongAsync(song, playList, forcePlatform: ViewModel.DetailForceSource, strictThirdPartyOnly: !string.IsNullOrWhiteSpace(ViewModel.DetailForceSource));
         }
     }
 
@@ -2730,7 +2730,7 @@ public sealed partial class MainWindow : Window
             {
                 ViewModel.IsFmModeActive = false;
                 var playList = ViewModel.FilteredDetailSongs.Count > 0 ? ViewModel.FilteredDetailSongs : ViewModel.DetailSongs;
-                await ViewModel.Player.PlaySongAsync(song, playList, forcePlatform: ViewModel.DetailForceSource);
+                await ViewModel.Player.PlaySongAsync(song, playList, forcePlatform: ViewModel.DetailForceSource, strictThirdPartyOnly: !string.IsNullOrWhiteSpace(ViewModel.DetailForceSource));
             }
         }
     }
@@ -2741,7 +2741,7 @@ public sealed partial class MainWindow : Window
         if (playList.Count > 0)
         {
             ViewModel.IsFmModeActive = false;
-            await ViewModel.Player.PlaySongAsync(playList[0], playList, forcePlatform: ViewModel.DetailForceSource);
+            await ViewModel.Player.PlaySongAsync(playList[0], playList, forcePlatform: ViewModel.DetailForceSource, strictThirdPartyOnly: !string.IsNullOrWhiteSpace(ViewModel.DetailForceSource));
         }
     }
 
@@ -3033,13 +3033,14 @@ public sealed partial class MainWindow : Window
         ViewModel.IsFmModeActive = false;
         if (ViewModel.CurrentSection == "Detail" && ViewModel.FilteredDetailSongs.Count > 0)
         {
-            await ViewModel.Player.PlaySongAsync(_contextMenuSong, ViewModel.FilteredDetailSongs, forcePlatform: ViewModel.DetailForceSource);
+            await ViewModel.Player.PlaySongAsync(_contextMenuSong, ViewModel.FilteredDetailSongs, forcePlatform: ViewModel.DetailForceSource, strictThirdPartyOnly: !string.IsNullOrWhiteSpace(ViewModel.DetailForceSource));
         }
         else if ((ViewModel.CurrentSection is "ThirdParty" or "BuiltInSources" ||
                   ViewModel.CurrentSection.StartsWith("Platform_", StringComparison.OrdinalIgnoreCase)) &&
                  ViewModel.ThirdPartySongs.Count > 0)
         {
-            await ViewModel.Player.PlaySongAsync(_contextMenuSong, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource);
+            bool isStrictHub = ViewModel.CurrentSection is "ThirdParty" or "BuiltInSources";
+            await ViewModel.Player.PlaySongAsync(_contextMenuSong, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource, strictThirdPartyOnly: isStrictHub);
         }
         else if (ViewModel.CurrentSection == "DiscoverHome" && ViewModel.FilteredDiscoverNewSongs.Count > 0)
         {
@@ -3506,8 +3507,23 @@ public sealed partial class MainWindow : Window
 
     private void SyncThirdPartyViewModeUi()
     {
+        bool isBiliCatalog = string.Equals(ViewModel.ThirdPartySource, "bili", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(ViewModel.ThirdPartySource, "bilibili", StringComparison.OrdinalIgnoreCase);
+        if (isBiliCatalog)
+        {
+            // B 站音乐曲库无歌单网格，隐藏「推荐歌单」并强制切为曲目模式（对齐交接文档 4.2）
+            _thirdPartyViewMode = "songs";
+        }
+        if (ThirdPartyModePlaylistsBtn != null)
+        {
+            ThirdPartyModePlaylistsBtn.Visibility = isBiliCatalog ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         bool isPlaylists = _thirdPartyViewMode == "playlists";
-        ApplyDynamicAccentButtonState(ThirdPartyModePlaylistsBtn, isPlaylists);
+        if (ThirdPartyModePlaylistsBtn != null)
+        {
+            ApplyDynamicAccentButtonState(ThirdPartyModePlaylistsBtn, isPlaylists);
+        }
         ApplyDynamicAccentButtonState(ThirdPartyModeSongsBtn, !isPlaylists);
         if (ThirdPartyModeQqMineBtn != null)
         {
@@ -3519,8 +3535,12 @@ public sealed partial class MainWindow : Window
         ThirdPartyRefreshPlaylistsBtn.Visibility = isPlaylists ? Visibility.Visible : Visibility.Collapsed;
         ThirdPartyPlayAllBtn.Visibility = isPlaylists ? Visibility.Collapsed : Visibility.Visible;
 
-        ThirdPartyPlaylistsScrollViewer.Visibility = isPlaylists ? Visibility.Visible : Visibility.Collapsed;
-        ThirdPartySongsListView.Visibility = isPlaylists ? Visibility.Collapsed : Visibility.Visible;
+        bool unavailable = UpdateThirdPartyUnavailableStateUi();
+        if (!unavailable)
+        {
+            ThirdPartyPlaylistsScrollViewer.Visibility = isPlaylists ? Visibility.Visible : Visibility.Collapsed;
+            ThirdPartySongsListView.Visibility = isPlaylists ? Visibility.Collapsed : Visibility.Visible;
+        }
     }
 
     private async void OnThirdPartyModeSwitchClick(object sender, RoutedEventArgs e)
@@ -3613,7 +3633,8 @@ public sealed partial class MainWindow : Window
             else
             {
                 ViewModel.IsFmModeActive = false;
-                await ViewModel.Player.PlaySongAsync(song, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource);
+                bool isStrictHub = ViewModel.CurrentSection is "ThirdParty" or "BuiltInSources";
+                await ViewModel.Player.PlaySongAsync(song, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource, strictThirdPartyOnly: isStrictHub);
             }
         }
     }
@@ -3624,7 +3645,8 @@ public sealed partial class MainWindow : Window
         {
             e.Handled = true;
             ViewModel.IsFmModeActive = false;
-            await ViewModel.Player.PlaySongAsync(song, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource);
+            bool isStrictHub = ViewModel.CurrentSection is "ThirdParty" or "BuiltInSources";
+            await ViewModel.Player.PlaySongAsync(song, ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource, strictThirdPartyOnly: isStrictHub);
         }
     }
 
@@ -3665,7 +3687,8 @@ public sealed partial class MainWindow : Window
     {
         if (ViewModel.ThirdPartySongs.Count == 0) return;
         ViewModel.IsFmModeActive = false;
-        await ViewModel.Player.PlaySongAsync(ViewModel.ThirdPartySongs[0], ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource);
+        bool isStrictHub = ViewModel.CurrentSection is "ThirdParty" or "BuiltInSources";
+        await ViewModel.Player.PlaySongAsync(ViewModel.ThirdPartySongs[0], ViewModel.ThirdPartySongs, forcePlatform: ViewModel.ActiveZoneForceSource, strictThirdPartyOnly: isStrictHub);
     }
 
     private void OnOpenLxScriptsManagerClick(object sender, RoutedEventArgs e)
@@ -3750,23 +3773,211 @@ public sealed partial class MainWindow : Window
 
     private static readonly (string Key, string Label)[] SourceHubCatalogPlatforms =
     {
+        ("bili", "B站音乐"),
+        ("kw", "酷我曲库"),
+        ("qishui", "汽水热歌"),
         ("tx", "QQ曲库"),
         ("wy", "网易曲库"),
         ("kg", "酷狗曲库"),
-        ("kw", "酷我曲库"),
-        ("mg", "咪咕曲库"),
-        ("qishui", "汽水热歌")
+        ("mg", "咪咕曲库")
     };
 
     private static readonly (string Key, string Label)[] BuiltInSourceTabs =
     {
         ("builtin_all", "⚡ 自带多源并发"),
-        ("gdmusic", "GD 音乐台"),
-        ("pyncmd", "PyNCMD (网易无损)"),
+        ("bilibili", "B站音频"),
+        ("qishui", "汽水直连"),
         ("kuwo", "酷我自带源"),
         ("kugou", "酷狗自带源"),
-        ("migu", "咪咕自带源")
+        ("migu", "咪咕自带源"),
+        ("pyncmd", "PyNCMD (网易)"),
+        ("gdmusic", "GD 音乐台")
     };
+
+    private List<string> GetAllowedCatalogKeysForCurrentHub()
+    {
+        bool isBuiltIn = ViewModel.CurrentSection == "BuiltInSources" || (_activeSourceHubMode == "builtin" && ViewModel.CurrentSection != "ThirdParty");
+        string sourceKey = isBuiltIn ? _selectedBuiltInSourceTab : _selectedImportedSourceTab;
+
+        IReadOnlyList<string>? lxPlatforms = null;
+        if (!isBuiltIn && (sourceKey.StartsWith("lx:", StringComparison.OrdinalIgnoreCase) || string.Equals(sourceKey, "lx_all", StringComparison.OrdinalIgnoreCase)))
+        {
+            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+            if (sourceKey.StartsWith("lx:", StringComparison.OrdinalIgnoreCase))
+            {
+                var id = sourceKey[3..];
+                var sc = ViewModel.LxScriptsList.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+                lxPlatforms = sc != null ? host.GetScriptCapabilitiesSummary(sc).SupportedPlatforms : [];
+            }
+            else
+            {
+                var union = new List<string>();
+                foreach (var sc in ViewModel.LxScriptsList.Where(x => x.Enabled))
+                {
+                    foreach (var p in host.GetScriptCapabilitiesSummary(sc).SupportedPlatforms)
+                    {
+                        if (!union.Contains(p, StringComparer.OrdinalIgnoreCase)) union.Add(p);
+                    }
+                }
+                lxPlatforms = union;
+            }
+        }
+
+        return Services.Api.ThirdPartyMusicService.GetAllowedCatalogsForSource(
+            sourceKey,
+            ViewModel.Config.Settings.EnabledMusicSources,
+            lxPlatforms);
+    }
+
+    private (bool IsUnavailable, string Title, string Reason, LxScriptItem? TargetScript) EvaluateCurrentThirdPartySourceAvailability()
+    {
+        if (ViewModel.CurrentSection != "ThirdParty")
+            return (false, string.Empty, string.Empty, null);
+
+        string sourceKey = _selectedImportedSourceTab;
+        if (string.Equals(sourceKey, "lx_all", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ViewModel.LxScriptsList.Count == 0)
+            {
+                return (true, "尚未导入落雪自定义音源", "点击下方「管理音源」导入本地脚本或在线脚本 URL，或切换至自带可用源（B 站 / 酷我 / 汽水）直接畅听。", null);
+            }
+            var enabled = ViewModel.LxScriptsList.Where(x => x.Enabled).ToList();
+            if (enabled.Count == 0)
+            {
+                return (true, "所有落雪脚本均已停用", "请在「管理音源」中勾选启用至少一个落雪脚本，或切换至自带可用源。", null);
+            }
+            if (enabled.All(x => !x.IsTestingLatency && x.LatencyMs is < 0))
+            {
+                var firstFailed = enabled[0];
+                var reason = !string.IsNullOrWhiteSpace(firstFailed.StatusDetail)
+                    ? firstFailed.StatusDetail
+                    : "全部已启用脚本测速均未通过，可能接口限流、额度用完或需要填写卡密。";
+                return (true, "全部已启用落雪脚本当前不可用", reason, firstFailed);
+            }
+            return (false, string.Empty, string.Empty, null);
+        }
+
+        if (sourceKey.StartsWith("lx:", StringComparison.OrdinalIgnoreCase))
+        {
+            var id = sourceKey[3..];
+            var script = ViewModel.LxScriptsList.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (script == null)
+            {
+                return (true, "找不到所选落雪脚本", "该脚本可能已被移除，请重新选择其他音源。", null);
+            }
+            if (!script.Enabled)
+            {
+                return (true, $"「{script.Name}」已停用", "该脚本当前处于停用状态，请在「管理音源」中重新勾选启用后再浏览曲库。", script);
+            }
+            if (!script.IsTestingLatency && script.LatencyMs is < 0)
+            {
+                var reason = !string.IsNullOrWhiteSpace(script.StatusDetail)
+                    ? script.StatusDetail
+                    : "该脚本测速或直链校验未通过，暂不可用于播放。";
+                return (true, $"「{script.Name}」当前不可用", reason, script);
+            }
+        }
+        else if (string.Equals(sourceKey, "custom", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(ViewModel.Config.Settings.CustomUnblockApiUrl))
+            {
+                return (true, "尚未配置自定义 API", "请在「管理音源 → 自定义 API」填写有效接口地址。", null);
+            }
+            if (!_isTestingCustomApiLatency && _customApiLatencyMs is < 0)
+            {
+                var reason = !string.IsNullOrWhiteSpace(_customApiStatusDetail)
+                    ? _customApiStatusDetail
+                    : "自定义接口检测不可用，请检查地址或服务状态。";
+                return (true, "自定义 API 当前不可用", reason, null);
+            }
+        }
+
+        return (false, string.Empty, string.Empty, null);
+    }
+
+    private bool UpdateThirdPartyUnavailableStateUi()
+    {
+        if (ThirdPartySourceUnavailableCard == null) return false;
+        var (unavailable, title, reason, targetScript) = EvaluateCurrentThirdPartySourceAvailability();
+        if (!unavailable)
+        {
+            ThirdPartySourceUnavailableCard.Visibility = Visibility.Collapsed;
+            if (ThirdPartyFilterActionBar != null) ThirdPartyFilterActionBar.Visibility = Visibility.Visible;
+            return false;
+        }
+
+        // 不可用时隐藏无效歌单/榜单/搜索栏并展示不可用说明卡片（对齐交接文档 4.2）
+        ThirdPartySourceUnavailableCard.Visibility = Visibility.Visible;
+        if (ThirdPartyFilterActionBar != null) ThirdPartyFilterActionBar.Visibility = Visibility.Collapsed;
+        if (ThirdPartyPlaylistsScrollViewer != null) ThirdPartyPlaylistsScrollViewer.Visibility = Visibility.Collapsed;
+        if (ThirdPartySongsListView != null) ThirdPartySongsListView.Visibility = Visibility.Collapsed;
+
+        if (ThirdPartyUnavailableTitleText != null) ThirdPartyUnavailableTitleText.Text = title;
+        if (ThirdPartyUnavailableReasonText != null) ThirdPartyUnavailableReasonText.Text = reason;
+        if (ThirdPartyUnavailableApiKeyBtn != null)
+        {
+            bool showKeyBtn = targetScript != null && targetScript.NeedsApiKeyUi;
+            ThirdPartyUnavailableApiKeyBtn.Visibility = showKeyBtn ? Visibility.Visible : Visibility.Collapsed;
+            ThirdPartyUnavailableApiKeyBtn.Content = targetScript != null ? targetScript.ApiKeyButtonText : "填写卡密";
+            ThirdPartyUnavailableApiKeyBtn.Tag = targetScript;
+        }
+        return true;
+    }
+
+    private async Task EnsureCatalogMatchesSelectedSourceAndLoadAsync(bool forceReload = false)
+    {
+        bool isBuiltIn = ViewModel.CurrentSection == "BuiltInSources";
+        var allowed = GetAllowedCatalogKeysForCurrentHub();
+        string currentCatalog = isBuiltIn ? _builtInCatalogKey : _importedCatalogKey;
+        if (allowed.Count > 0 && !allowed.Any(c => string.Equals(c, currentCatalog, StringComparison.OrdinalIgnoreCase)))
+        {
+            currentCatalog = allowed[0];
+            if (isBuiltIn) _builtInCatalogKey = currentCatalog;
+            else _importedCatalogKey = currentCatalog;
+            forceReload = true;
+        }
+
+        RebuildSourceHubCatalogButtonsUi();
+        RefreshSourceHubHeaderUi();
+
+        if (UpdateThirdPartyUnavailableStateUi())
+        {
+            return;
+        }
+
+        bool isBili = string.Equals(currentCatalog, "bili", StringComparison.OrdinalIgnoreCase);
+        bool sameCatalog = string.Equals(ViewModel.ThirdPartySource, currentCatalog, StringComparison.OrdinalIgnoreCase);
+        if (!sameCatalog || forceReload)
+        {
+            var defCat = Services.Api.ThirdPartyMusicService.GetPlaylistCategories(currentCatalog).FirstOrDefault().Key ?? "all";
+            var defBoard = Services.Api.ThirdPartyMusicService.GetBoards(currentCatalog).FirstOrDefault().Key ?? "hot";
+            ViewModel.ResetThirdPartyZoneState(currentCatalog, defCat, defBoard);
+            ThirdPartySearchBox.Text = string.Empty;
+            _thirdPartyViewMode = isBili ? "songs" : "playlists";
+        }
+
+        SyncThirdPartyViewModeUi();
+        if (_thirdPartyViewMode == "playlists")
+        {
+            var defCat = Services.Api.ThirdPartyMusicService.GetPlaylistCategories(currentCatalog).FirstOrDefault().Key ?? "all";
+            var catToUse = string.IsNullOrWhiteSpace(ViewModel.ThirdPartyCategoryKey) ? defCat : ViewModel.ThirdPartyCategoryKey;
+            RebuildThirdPartyCategoryButtonsUi(currentCatalog, catToUse);
+            if (ViewModel.ThirdPartyPlaylists.Count == 0)
+            {
+                ThirdPartyPlaylistsScrollViewer?.ChangeView(null, 0, null, disableAnimation: true);
+                await ViewModel.LoadThirdPartyPlaylistsAsync(currentCatalog, catToUse, nextPage: false);
+            }
+        }
+        else
+        {
+            var kw = ThirdPartySearchBox.Text.Trim();
+            RebuildThirdPartyBoardButtonsUi(currentCatalog, string.IsNullOrWhiteSpace(kw) ? ViewModel.ThirdPartyBoardKey : "");
+            if (ViewModel.ThirdPartySongs.Count == 0 && string.IsNullOrWhiteSpace(kw))
+            {
+                await ViewModel.LoadThirdPartyBoardAsync(currentCatalog, ViewModel.ThirdPartyBoardKey);
+            }
+        }
+    }
 
     private async Task ActivateSourceHubZoneAsync(string mode)
     {
@@ -3789,6 +4000,7 @@ public sealed partial class MainWindow : Window
             }
 
             ViewModel.ActiveZoneForceSource = _selectedImportedSourceTab;
+            SyncLxScriptsDiagnosticsFromHost();
         }
         else
         {
@@ -3800,26 +4012,8 @@ public sealed partial class MainWindow : Window
             ViewModel.ActiveZoneForceSource = _selectedBuiltInSourceTab;
         }
 
-        string catalogKey = mode == "builtin" ? _builtInCatalogKey : _importedCatalogKey;
-        bool sameCatalog = string.Equals(ViewModel.ThirdPartySource, catalogKey, StringComparison.OrdinalIgnoreCase);
-        if (!sameCatalog)
-        {
-            var defCat = Services.Api.ThirdPartyMusicService.GetPlaylistCategories(catalogKey).FirstOrDefault().Key ?? "all";
-            var defBoard = Services.Api.ThirdPartyMusicService.GetBoards(catalogKey).FirstOrDefault().Key ?? "hot";
-            ViewModel.ResetThirdPartyZoneState(catalogKey, defCat, defBoard);
-            ThirdPartySearchBox.Text = string.Empty;
-            _thirdPartyViewMode = "playlists";
-        }
-
-        if (mode == "imported")
-        {
-            SyncLxScriptsDiagnosticsFromHost();
-        }
-
         RebuildSourceHubTabsUi();
-        RebuildSourceHubCatalogButtonsUi();
-        RefreshSourceHubHeaderUi();
-        SyncThirdPartyViewModeUi();
+        await EnsureCatalogMatchesSelectedSourceAndLoadAsync();
 
         // 首次进入第三方音源专区时自动后台测速一次，方便直接挑选最快音源
         if (mode == "imported" && !_hasAutoTestedThirdPartyLatency && !_isTestingThirdPartyLatency &&
@@ -3827,27 +4021,6 @@ public sealed partial class MainWindow : Window
         {
             _hasAutoTestedThirdPartyLatency = true;
             _ = RunThirdPartySourcesLatencyTestAsync(userInitiated: false);
-        }
-
-        if (_thirdPartyViewMode == "playlists")
-        {
-            var defCat = Services.Api.ThirdPartyMusicService.GetPlaylistCategories(catalogKey).FirstOrDefault().Key ?? "all";
-            var catToUse = string.IsNullOrWhiteSpace(ViewModel.ThirdPartyCategoryKey) ? defCat : ViewModel.ThirdPartyCategoryKey;
-            RebuildThirdPartyCategoryButtonsUi(catalogKey, catToUse);
-            if (ViewModel.ThirdPartyPlaylists.Count == 0)
-            {
-                ThirdPartyPlaylistsScrollViewer?.ChangeView(null, 0, null, disableAnimation: true);
-                await ViewModel.LoadThirdPartyPlaylistsAsync(catalogKey, catToUse, nextPage: false);
-            }
-        }
-        else
-        {
-            var kw = ThirdPartySearchBox.Text.Trim();
-            RebuildThirdPartyBoardButtonsUi(catalogKey, string.IsNullOrWhiteSpace(kw) ? ViewModel.ThirdPartyBoardKey : "");
-            if (ViewModel.ThirdPartySongs.Count == 0 && string.IsNullOrWhiteSpace(kw))
-            {
-                await ViewModel.LoadThirdPartyBoardAsync(catalogKey, ViewModel.ThirdPartyBoardKey);
-            }
         }
     }
 
@@ -4048,11 +4221,11 @@ public sealed partial class MainWindow : Window
 
         return latencyMs switch
         {
-            >= 0 and < 500 => (
+            >= 0 and < 450 => (
                 Windows.UI.Color.FromArgb(255, 74, 222, 128),
                 Windows.UI.Color.FromArgb(34, 34, 197, 94),
                 Windows.UI.Color.FromArgb(255, 34, 197, 94)),
-            >= 500 and < 1500 => (
+            >= 450 and <= 1200 => (
                 Windows.UI.Color.FromArgb(255, 251, 191, 36),
                 Windows.UI.Color.FromArgb(36, 245, 158, 11),
                 Windows.UI.Color.FromArgb(255, 245, 158, 11)),
@@ -4237,7 +4410,10 @@ public sealed partial class MainWindow : Window
             if (ViewModel.CurrentSection == "ThirdParty")
             {
                 RebuildSourceHubTabsUi();
+                RebuildSourceHubCatalogButtonsUi();
+                UpdateThirdPartyUnavailableStateUi();
             }
+            SyncBuiltInSourceCardLatencies();
         }
     }
 
@@ -4289,9 +4465,15 @@ public sealed partial class MainWindow : Window
         if (SourceHubCatalogPanel == null) return;
         SourceHubCatalogPanel.Children.Clear();
 
+        var allowed = GetAllowedCatalogKeysForCurrentHub();
         string activeCatalogKey = ViewModel.CurrentSection == "BuiltInSources" ? _builtInCatalogKey : _importedCatalogKey;
         foreach (var (key, label) in SourceHubCatalogPlatforms)
         {
+            if (allowed.Count > 0 && !allowed.Any(a => string.Equals(a, key, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
             var btn = new Button
             {
                 Content = label,
@@ -4345,7 +4527,9 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                ThirdPartyLxStatusText.Text = $"已选定音源：{sourceLabel}（失败将自动回退可用源）· 下方浏览曲库：{meta.ZoneTitle}";
+                bool isSingle = Services.Audio.AudioPlayerService.IsExplicitSingleSource(sourceKey);
+                string lockNote = isSingle ? "严格单源锁定 · 绝不偷回官方" : "纯第三方多源并发";
+                ThirdPartyLxStatusText.Text = $"已选定音源：{sourceLabel}（{lockNote}）· 仅展示该源支持曲库：{meta.ZoneTitle}";
             }
         }
     }
@@ -4390,17 +4574,20 @@ public sealed partial class MainWindow : Window
             }
             ViewModel.ActiveZoneForceSource = _selectedImportedSourceTab;
             RebuildSourceHubTabsUi();
+            RebuildSourceHubCatalogButtonsUi();
             RefreshSourceHubHeaderUi();
+            UpdateThirdPartyUnavailableStateUi();
         }
         else if (ViewModel.CurrentSection == "BuiltInSources")
         {
             ViewModel.ActiveZoneForceSource = _selectedBuiltInSourceTab;
             RebuildSourceHubTabsUi();
+            RebuildSourceHubCatalogButtonsUi();
             RefreshSourceHubHeaderUi();
         }
     }
 
-    private void OnSourceHubTabClick(object sender, RoutedEventArgs e)
+    private async void OnSourceHubTabClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button btn || btn.Tag is not string key) return;
         if (ViewModel.CurrentSection == "BuiltInSources")
@@ -4414,7 +4601,30 @@ public sealed partial class MainWindow : Window
 
         ViewModel.ActiveZoneForceSource = key;
         RebuildSourceHubTabsUi();
-        RefreshSourceHubHeaderUi();
+        await EnsureCatalogMatchesSelectedSourceAndLoadAsync();
+    }
+
+    private async void OnThirdPartyUnavailableRetestClick(object sender, RoutedEventArgs e)
+    {
+        await RunThirdPartySourcesLatencyTestAsync(userInitiated: true);
+        if (ViewModel.CurrentSection == "ThirdParty")
+        {
+            await EnsureCatalogMatchesSelectedSourceAndLoadAsync();
+        }
+    }
+
+    private async void OnThirdPartyUnavailableApiKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is LxScriptItem script)
+        {
+            await ShowConfigureLxScriptApiKeyDialogAsync(script);
+        }
+    }
+
+    private async void OnThirdPartySwitchToBuiltInClick(object sender, RoutedEventArgs e)
+    {
+        _selectedBuiltInSourceTab = "builtin_all";
+        await NavigateToSectionAsync("BuiltInSources");
     }
 
     private async void OnSourceHubCatalogClick(object sender, RoutedEventArgs e)
@@ -4472,6 +4682,8 @@ public sealed partial class MainWindow : Window
         }
 
         if (SourceHubPanel != null) SourceHubPanel.Visibility = Visibility.Collapsed;
+        if (ThirdPartySourceUnavailableCard != null) ThirdPartySourceUnavailableCard.Visibility = Visibility.Collapsed;
+        if (ThirdPartyFilterActionBar != null) ThirdPartyFilterActionBar.Visibility = Visibility.Visible;
         if (ThirdPartyManageLxBtnText != null) ThirdPartyManageLxBtnText.Text = "管理洛雪脚本";
 
         var meta = Services.Api.ThirdPartyMusicService.GetPlatformZoneMeta(sourceKey);
@@ -6731,11 +6943,13 @@ public sealed partial class MainWindow : Window
 
         var builtInEntries = new List<(string Key, string Label)>
         {
-            ("gdmusic", "GD 音乐台"),
-            ("pyncmd", "PyNCMD (网易无损)"),
+            ("bilibili", "B站音频 (DASH)"),
+            ("qishui", "汽水直连"),
             ("kuwo", "酷我自带源"),
             ("kugou", "酷狗自带源"),
-            ("migu", "咪咕自带源")
+            ("migu", "咪咕自带源"),
+            ("pyncmd", "PyNCMD (网易)"),
+            ("gdmusic", "GD 音乐台")
         };
         if ((song?.NumericId ?? 0) > 0)
         {
@@ -8965,6 +9179,12 @@ public sealed partial class MainWindow : Window
         UpdateSingleMusicSourceCard(
             SrcCard_gdmusic, SrcIconBg_gdmusic, SrcIconPath_gdmusic, SrcCheckBg_gdmusic, SrcCheckIcon_gdmusic,
             selected.Contains("gdmusic"), Windows.UI.Color.FromArgb(255, 66, 133, 244), true);
+        UpdateSingleMusicSourceCard(
+            SrcCard_bilibili, SrcIconBg_bilibili, SrcIconPath_bilibili, SrcCheckBg_bilibili, SrcCheckIcon_bilibili,
+            selected.Contains("bilibili"), Windows.UI.Color.FromArgb(255, 251, 114, 153), true);
+        UpdateSingleMusicSourceCard(
+            SrcCard_qishui, SrcIconBg_qishui, SrcIconPath_qishui, SrcCheckBg_qishui, SrcCheckIcon_qishui,
+            selected.Contains("qishui"), Windows.UI.Color.FromArgb(255, 6, 182, 212), true);
 
         SyncLxScriptsPrimaryState();
         var enabledLxList = ViewModel.LxScriptsList.Where(x => x.Enabled).ToList();
@@ -9018,7 +9238,7 @@ public sealed partial class MainWindow : Window
         _isProbingAllSourcesLatency = true;
         if (TestSourcesLatencyBtn != null) TestSourcesLatencyBtn.IsEnabled = false;
         if (TestSourcesLatencyBtnText != null) TestSourcesLatencyBtnText.Text = "测速中...";
-        foreach (var tb in new[] { SrcSubText_migu, SrcSubText_kugou, SrcSubText_kuwo, SrcSubText_pyncmd, SrcSubText_gdmusic })
+        foreach (var tb in new[] { SrcSubText_bilibili, SrcSubText_qishui, SrcSubText_migu, SrcSubText_kugou, SrcSubText_kuwo, SrcSubText_pyncmd, SrcSubText_gdmusic })
         {
             if (tb != null) tb.Text = "测速中...";
         }
@@ -9074,6 +9294,8 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        ApplyCard(SrcSubText_bilibili, SrcCard_bilibili, "bilibili");
+        ApplyCard(SrcSubText_qishui, SrcCard_qishui, "qishui");
         ApplyCard(SrcSubText_migu, SrcCard_migu, "migu");
         ApplyCard(SrcSubText_kugou, SrcCard_kugou, "kugou");
         ApplyCard(SrcSubText_kuwo, SrcCard_kuwo, "kuwo");
@@ -9154,6 +9376,70 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private static string ReadScriptFileWithAutoEncoding(string filePath)
+    {
+        var bytes = File.ReadAllBytes(filePath);
+        if (bytes.Length == 0) return string.Empty;
+
+        // 1. UTF-8 BOM
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return global::System.Text.Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        // 2. UTF-16 LE BOM
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return global::System.Text.Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        // 3. UTF-16 BE BOM
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return global::System.Text.Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+
+        // 4. 严格 UTF-8 校验，若存在非法多字节序列则回退 GB18030(GBK)
+        try
+        {
+            var strictUtf8 = new global::System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            return strictUtf8.GetString(bytes).TrimStart('\uFEFF');
+        }
+        catch
+        {
+            global::System.Text.Encoding.RegisterProvider(global::System.Text.CodePagesEncodingProvider.Instance);
+            return global::System.Text.Encoding.GetEncoding("GB18030").GetString(bytes).TrimStart('\uFEFF');
+        }
+    }
+
+    private async Task AutoTestSingleLxScriptAsync(LxScriptItem script)
+    {
+        if (script == null) return;
+        script.IsTestingLatency = true;
+        script.StatusDetail = "正在检测响应延迟与直链有效性...";
+        if (ViewModel.CurrentSection == "ThirdParty") RebuildSourceHubTabsUi();
+
+        try
+        {
+            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+            var (ok, ms, detail) = await host.TestScriptLatencyAsync(script, CancellationToken.None);
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                script.IsTestingLatency = false;
+                script.LatencyMs = ok ? ms : -1;
+                script.StatusDetail = detail;
+                SyncBuiltInSourceCardLatencies();
+                RefreshSourceHubIfVisible();
+                if (ok && ViewModel.CurrentSection == "ThirdParty")
+                {
+                    await EnsureCatalogMatchesSelectedSourceAndLoadAsync();
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                script.IsTestingLatency = false;
+                script.LatencyMs = -1;
+                script.StatusDetail = ex.Message;
+                RefreshSourceHubIfVisible();
+            });
+        }
+    }
+
     private async void OnImportLocalLxScriptClick(object sender, RoutedEventArgs e)
     {
         try
@@ -9161,23 +9447,29 @@ public sealed partial class MainWindow : Window
             string? selectedPath = await Helpers.Win32Interop.PickOpenFileAsync(
                 GetDialogOwnerHwnd(),
                 "导入本地洛雪音源脚本",
-                "JavaScript 脚本 (*.js)|*.js|所有文件 (*.*)|*.*");
+                "洛雪音源脚本 (*.js;*.lxjs;*.txt)|*.js;*.lxjs;*.txt|所有文件 (*.*)|*.*");
             if (string.IsNullOrWhiteSpace(selectedPath)) return;
 
-            var content = await File.ReadAllTextAsync(selectedPath);
+            var content = ReadScriptFileWithAutoEncoding(selectedPath);
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                ViewModel.StatusToast = "导入失败：所选脚本文件内容为空";
+                return;
+            }
+
             var scriptItem = Services.Api.NeteaseApiClient.ParseLxScriptHeader(content, Path.GetFileNameWithoutExtension(selectedPath));
             ViewModel.Config.Settings.LxMusicScripts.Add(scriptItem);
             ViewModel.Config.Settings.ActiveLxMusicApiId = scriptItem.Id;
             ViewModel.LxScriptsList.Add(scriptItem);
             if (!ViewModel.Config.Settings.EnabledMusicSources.Any(x => string.Equals(x, "lxMusic", StringComparison.OrdinalIgnoreCase)))
             {
-                ViewModel.Config.Settings.EnabledMusicSources.Add("lxMusic");
+                ViewModel.Config.Settings.EnabledMusicSources.Insert(0, "lxMusic");
             }
             SyncMusicSourceCardsUi();
             RefreshSourceHubIfVisible();
-            App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>().PreWarmScripts(ViewModel.LxScriptsList);
             await ViewModel.Config.SaveSettingsAsync();
-            ViewModel.StatusToast = $"已成功导入洛雪音源脚本：{scriptItem.Name} ({scriptItem.Version})";
+            ViewModel.StatusToast = $"已导入洛雪脚本：{scriptItem.Name} (v{scriptItem.Version})，正在自动测速...";
+            _ = AutoTestSingleLxScriptAsync(scriptItem);
         }
         catch (Exception ex)
         {
@@ -9187,8 +9479,8 @@ public sealed partial class MainWindow : Window
 
     private async void OnImportUrlLxScriptClick(object sender, RoutedEventArgs e)
     {
-        var url = LxScriptUrlInputBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        var rawUrl = LxScriptUrlInputBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(rawUrl) || !rawUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
             ViewModel.StatusToast = "请输入有效的 http/https 洛雪音源脚本 URL";
             return;
@@ -9196,27 +9488,202 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-            var content = await http.GetStringAsync(url);
-            var fallbackName = Path.GetFileNameWithoutExtension(new Uri(url).AbsolutePath);
+            var apiKey = LxScriptApiKeyInputBox?.Text.Trim() ?? string.Empty;
+            var finalUrl = string.IsNullOrEmpty(apiKey)
+                ? rawUrl
+                : Services.Unblock.LxScriptHostService.ApplyQueryKeyToUrl(rawUrl, apiKey);
+
+            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+            var (ok, content, err) = await host.FetchOnlineScriptAsync(finalUrl);
+            if (!ok || string.IsNullOrWhiteSpace(content))
+            {
+                ViewModel.StatusToast = $"在线导入失败：{err ?? "未能获取到有效脚本"}";
+                return;
+            }
+
+            var fallbackName = Path.GetFileNameWithoutExtension(new Uri(finalUrl).AbsolutePath);
             var scriptItem = Services.Api.NeteaseApiClient.ParseLxScriptHeader(content, string.IsNullOrWhiteSpace(fallbackName) ? "在线洛雪音源" : fallbackName);
+            scriptItem.SourceUrl = finalUrl;
             ViewModel.Config.Settings.LxMusicScripts.Add(scriptItem);
             ViewModel.Config.Settings.ActiveLxMusicApiId = scriptItem.Id;
             ViewModel.LxScriptsList.Add(scriptItem);
             LxScriptUrlInputBox.Text = string.Empty;
+            if (LxScriptApiKeyInputBox != null) LxScriptApiKeyInputBox.Text = string.Empty;
             if (!ViewModel.Config.Settings.EnabledMusicSources.Any(x => string.Equals(x, "lxMusic", StringComparison.OrdinalIgnoreCase)))
             {
-                ViewModel.Config.Settings.EnabledMusicSources.Add("lxMusic");
+                ViewModel.Config.Settings.EnabledMusicSources.Insert(0, "lxMusic");
             }
             SyncMusicSourceCardsUi();
             RefreshSourceHubIfVisible();
-            App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>().PreWarmScripts(ViewModel.LxScriptsList);
             await ViewModel.Config.SaveSettingsAsync();
-            ViewModel.StatusToast = $"已从 URL 导入洛雪音源：{scriptItem.Name} ({scriptItem.Version})";
+            ViewModel.StatusToast = $"已从 URL 导入洛雪音源：{scriptItem.Name} (v{scriptItem.Version})，正在自动测速...";
+            _ = AutoTestSingleLxScriptAsync(scriptItem);
         }
         catch (Exception ex)
         {
             ViewModel.StatusToast = $"在线导入洛雪脚本失败：{ex.Message}";
+        }
+    }
+
+    private async void OnSortLxScriptsByLatencyClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.LxScriptsList.Count <= 1) return;
+        var sorted = ViewModel.LxScriptsList
+            .OrderBy(x => x.LatencyMs is >= 0 ? 0 : (x.LatencyMs == null ? 1 : 2))
+            .ThenBy(x => x.LatencyMs is >= 0 ? x.LatencyMs.Value : int.MaxValue)
+            .ToList();
+
+        ViewModel.LxScriptsList.Clear();
+        ViewModel.Config.Settings.LxMusicScripts.Clear();
+        foreach (var item in sorted)
+        {
+            ViewModel.LxScriptsList.Add(item);
+            ViewModel.Config.Settings.LxMusicScripts.Add(item);
+        }
+        SyncMusicSourceCardsUi();
+        RefreshSourceHubIfVisible();
+        await ViewModel.Config.SaveSettingsAsync();
+        ViewModel.StatusToast = "已按实测响应延迟从低到高排序";
+    }
+
+    private async void OnPickFastestLxScriptClick(object sender, RoutedEventArgs e)
+    {
+        var fastest = ViewModel.LxScriptsList
+            .Where(x => x.LatencyMs is >= 0)
+            .OrderBy(x => x.LatencyMs!.Value)
+            .FirstOrDefault();
+
+        if (fastest == null)
+        {
+            ViewModel.StatusToast = "暂无可用延迟记录，正在自动执行全部测速...";
+            await RunThirdPartySourcesLatencyTestAsync(userInitiated: true);
+            fastest = ViewModel.LxScriptsList
+                .Where(x => x.LatencyMs is >= 0)
+                .OrderBy(x => x.LatencyMs!.Value)
+                .FirstOrDefault();
+            if (fastest == null)
+            {
+                ViewModel.StatusToast = "当前没有测速可用的落雪脚本";
+                return;
+            }
+        }
+
+        fastest.Enabled = true;
+        var cfg = ViewModel.Config.Settings.LxMusicScripts.FirstOrDefault(x => x.Id == fastest.Id);
+        if (cfg != null) cfg.Enabled = true;
+        ViewModel.Config.Settings.ActiveLxMusicApiId = fastest.Id;
+        if (!ViewModel.Config.Settings.EnabledMusicSources.Any(x => string.Equals(x, "lxMusic", StringComparison.OrdinalIgnoreCase)))
+        {
+            ViewModel.Config.Settings.EnabledMusicSources.Insert(0, "lxMusic");
+        }
+        SyncMusicSourceCardsUi();
+        RefreshSourceHubIfVisible();
+        await ViewModel.Config.SaveSettingsAsync();
+        ViewModel.StatusToast = $"已选用最快脚本：{fastest.Name} ({fastest.LatencyMs}ms)";
+    }
+
+    private async void OnConfigureLxScriptApiKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is LxScriptItem script)
+        {
+            await ShowConfigureLxScriptApiKeyDialogAsync(script);
+        }
+    }
+
+    private async Task ShowConfigureLxScriptApiKeyDialogAsync(LxScriptItem script)
+    {
+        var inputBox = new TextBox
+        {
+            PlaceholderText = "输入卡密 / API Key（留空保存可清除）",
+            MinWidth = 340
+        };
+        var hintText = new TextBlock
+        {
+            Text = !string.IsNullOrWhiteSpace(script.SourceUrl)
+                ? "将自动更新脚本 URL 的 ?key= 参数并以官方 UA 重新拉取完整脚本，保持 MD5 签名有效。"
+                : "将自动更新该本地脚本中的内联 API_KEY 常量并热重载测速。",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
+        };
+
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(hintText);
+        panel.Children.Add(inputBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = $"配置卡密 · {script.Name}",
+            Content = panel,
+            PrimaryButtonText = "保存并测速",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = this.Content.XamlRoot
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result != ContentDialogResult.Primary) return;
+
+        var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        var (ok, msg) = await host.UpdateScriptApiKeyAsync(script, inputBox.Text.Trim());
+        if (!ok)
+        {
+            ViewModel.StatusToast = $"配置卡密失败：{msg}";
+            return;
+        }
+
+        // 同步到持久化配置列表
+        var cfgItem = ViewModel.Config.Settings.LxMusicScripts.FirstOrDefault(x => x.Id == script.Id);
+        if (cfgItem != null && !ReferenceEquals(cfgItem, script))
+        {
+            cfgItem.ScriptContent = script.ScriptContent;
+            cfgItem.SourceUrl = script.SourceUrl;
+            cfgItem.Name = script.Name;
+            cfgItem.Version = script.Version;
+            cfgItem.Author = script.Author;
+            cfgItem.Description = script.Description;
+            cfgItem.Homepage = script.Homepage;
+        }
+        await ViewModel.Config.SaveSettingsAsync();
+        SyncMusicSourceCardsUi();
+        RefreshSourceHubIfVisible();
+        ViewModel.StatusToast = $"{msg}，正在重新测速...";
+        await AutoTestSingleLxScriptAsync(script);
+    }
+
+    private async void OnRefreshOnlineLxScriptClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not LxScriptItem script) return;
+        btn.IsEnabled = false;
+        try
+        {
+            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+            var (ok, msg) = await host.RefreshOnlineScriptAsync(script);
+            if (!ok)
+            {
+                ViewModel.StatusToast = $"更新失败：{msg}";
+                return;
+            }
+
+            var cfgItem = ViewModel.Config.Settings.LxMusicScripts.FirstOrDefault(x => x.Id == script.Id);
+            if (cfgItem != null && !ReferenceEquals(cfgItem, script))
+            {
+                cfgItem.ScriptContent = script.ScriptContent;
+                cfgItem.Version = script.Version;
+                cfgItem.Name = script.Name;
+                cfgItem.Author = script.Author;
+                cfgItem.Description = script.Description;
+                cfgItem.Homepage = script.Homepage;
+            }
+            await ViewModel.Config.SaveSettingsAsync();
+            SyncMusicSourceCardsUi();
+            RefreshSourceHubIfVisible();
+            ViewModel.StatusToast = $"{msg}，正在自动测速...";
+            _ = AutoTestSingleLxScriptAsync(script);
+        }
+        finally
+        {
+            btn.IsEnabled = true;
         }
     }
 

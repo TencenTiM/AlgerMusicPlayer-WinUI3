@@ -61,8 +61,22 @@ public class AudioPlayerService : IDisposable
     private string? _streamRetrySongId;
     // 当前播放队列（或单曲切换）记住的定向音源 key（例如 lx:<scriptId> / gdmusic / kuwo；null 表示多源自动并发）
     private string? _activeQueueForcePlatform;
+    // 纯第三方队列锁：从第三方/自带专区起播后，切上一首/下一首/切音质均严禁回退网易云/QQ 官方接口
+    private bool _strictThirdPartyOnly;
+    private string? _lastResolveErrorMessage;
 
     public string? ActiveForcePlatform => _activeQueueForcePlatform;
+    public bool StrictThirdPartyOnly => _strictThirdPartyOnly;
+
+    /// <summary>
+    /// 判定是否为用户显式指定的单一音源（非 auto / unblock_all / builtin_all / lx_all），命中时严格单源锁定绝不偷回其他源
+    /// </summary>
+    public static bool IsExplicitSingleSource(string? forcePlatform)
+    {
+        if (string.IsNullOrWhiteSpace(forcePlatform)) return false;
+        var norm = forcePlatform.Trim().ToLowerInvariant();
+        return norm is not ("auto" or "unblock_all" or "builtin_all" or "lx_all");
+    }
 
     public ObservableCollection<SongItem> Queue { get; } = [];
     public SongItem? CurrentSong { get; private set; }
@@ -401,7 +415,7 @@ public class AudioPlayerService : IDisposable
     /// <summary>
     /// 播放指定歌曲并可选替换当前播放队列
     /// </summary>
-    public async Task PlaySongAsync(SongItem song, IEnumerable<SongItem>? newQueue = null, string? forcePlatform = null, TimeSpan? initialSeekPosition = null, string? preResolvedUrl = null, bool allowFastStart = true)
+    public async Task PlaySongAsync(SongItem song, IEnumerable<SongItem>? newQueue = null, string? forcePlatform = null, TimeSpan? initialSeekPosition = null, string? preResolvedUrl = null, bool allowFastStart = true, bool? strictThirdPartyOnly = null)
     {
         if (song == null) return;
 
@@ -409,13 +423,20 @@ public class AudioPlayerService : IDisposable
         if (string.Equals(forcePlatform, "auto", StringComparison.OrdinalIgnoreCase))
         {
             _activeQueueForcePlatform = null;
+            _strictThirdPartyOnly = false;
             forcePlatform = null;
         }
         else if (newQueue != null)
         {
             _activeQueueForcePlatform = string.IsNullOrWhiteSpace(forcePlatform) ? null : forcePlatform;
+            _strictThirdPartyOnly = strictThirdPartyOnly ?? false;
+        }
+        else if (strictThirdPartyOnly.HasValue)
+        {
+            _strictThirdPartyOnly = strictThirdPartyOnly.Value;
         }
         var effectiveForcePlatform = !string.IsNullOrWhiteSpace(forcePlatform) ? forcePlatform : _activeQueueForcePlatform;
+        _lastResolveErrorMessage = null;
 
         int sessionId = Interlocked.Increment(ref _currentPlaySessionId);
         _loadCts?.Cancel();
@@ -527,7 +548,10 @@ public class AudioPlayerService : IDisposable
 
             if (string.IsNullOrWhiteSpace(resolvedSource))
             {
-                StatusMessage?.Invoke($"无法解析《{song.Name}》的音频源，已自动跳过");
+                var errTip = !string.IsNullOrWhiteSpace(_lastResolveErrorMessage)
+                    ? _lastResolveErrorMessage!
+                    : $"无法解析《{song.Name}》的音频源";
+                StatusMessage?.Invoke(errTip);
                 RunOnUi(() =>
                 {
                     song.IsLoading = false;
@@ -555,6 +579,7 @@ public class AudioPlayerService : IDisposable
             {
                 string? effectiveMpvSource = resolvedSource;
                 string? referrer = isLocalOrUnc ? null : GetHttpReferrerForStream(song, resolvedSource);
+                string? userAgent = isLocalOrUnc ? null : GetHttpUserAgentForStream(song, resolvedSource);
 
                 lock (_deviceLock)
                 {
@@ -573,6 +598,7 @@ public class AudioPlayerService : IDisposable
                     {
                         FilePath = effectiveMpvSource,
                         HttpReferrer = referrer,
+                        HttpUserAgent = userAgent,
                         ShouldPlay = true,
                         SeekTimeSeconds = initialSeekPosition?.TotalSeconds ?? 0,
                         Volume = Math.Clamp(_configService.Settings.Volume, 0f, 1f),
@@ -790,18 +816,38 @@ public class AudioPlayerService : IDisposable
     private static readonly TimeSpan SpeculativeUnblockDelay = TimeSpan.FromMilliseconds(800);
 
     /// <summary>
-    /// 实时切换当前播放歌曲的音源通道（支持多源自动 / 指定导入脚本 / 指定自带源 / 官方源），保持进度无缝重载
+    /// 实时切换当前播放歌曲的音源通道（支持多源自动 / 指定导入脚本 / 指定自带源 / 官方源），清缓存并保持进度无缝重载
     /// </summary>
     public async Task SwitchPlaybackSourceAsync(string? sourceKey, string displayName)
     {
         var normalizedKey = string.IsNullOrWhiteSpace(sourceKey) ? "auto" : sourceKey.Trim();
+        bool backToAutoOrOfficial = string.Equals(normalizedKey, "auto", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(normalizedKey, "netease", StringComparison.OrdinalIgnoreCase);
+
         _activeQueueForcePlatform = string.Equals(normalizedKey, "auto", StringComparison.OrdinalIgnoreCase)
             ? null
             : normalizedKey;
+        if (backToAutoOrOfficial)
+        {
+            _strictThirdPartyOnly = false;
+        }
 
+        // 热切源时彻底清空下一首预加载缓存、当前曲解析缓存与音质上限缓存，防旧源残留覆盖
         lock (_prefetchLock)
         {
             _prefetchedSources.Clear();
+        }
+        _unblockService.ClearCacheForSong(CurrentSong);
+        if (CurrentSong != null)
+        {
+            var prefix = $"{CurrentSong.Id}|";
+            foreach (var k in _observedExternalCeiling.Keys.ToList())
+            {
+                if (k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    _observedExternalCeiling.TryRemove(k, out _);
+                }
+            }
         }
 
         if (CurrentSong == null || CurrentSong.IsLocalSong)
@@ -1646,6 +1692,19 @@ public class AudioPlayerService : IDisposable
         return null;
     }
 
+    private static string? GetHttpUserAgentForStream(SongItem song, string sourceUrl)
+    {
+        if (song.Source == "qishui" ||
+            string.Equals(song.ResolvedPlatform, "qishui", StringComparison.OrdinalIgnoreCase) ||
+            sourceUrl.Contains("douyin", StringComparison.OrdinalIgnoreCase) ||
+            sourceUrl.Contains("qishui", StringComparison.OrdinalIgnoreCase) ||
+            sourceUrl.Contains("byte", StringComparison.OrdinalIgnoreCase))
+        {
+            return "LunaOpenSDK/1.0.10";
+        }
+        return null;
+    }
+
     /// <summary>
     /// 解析歌曲可播放地址（支持本地/SMB 文件、B站音频、网易云直连及多音源解灰回退，并实时计算正在播放的音质徽章）
     /// </summary>
@@ -1708,14 +1767,17 @@ public class AudioPlayerService : IDisposable
             return null;
         }
 
-        // 1.1 专区定向音源或底栏手动指定音源优先路由（国际平台除外；指定源无该曲时平滑回退全量多源并发）
+        // 1.1 专区定向音源或底栏手动指定音源路由（严格单源锁定：显式单源失败立即停止报错，绝不偷回官方 VIP 或其他源）
         bool isIntlTrack = song.Source is "spotify" or "apple" or "deezer" or "tidal" or "qobuz" or "ytmusic";
         if (!string.IsNullOrWhiteSpace(forcePlatform) &&
             !string.Equals(forcePlatform, "auto", StringComparison.OrdinalIgnoreCase) &&
             !isIntlTrack)
         {
             var forcedNorm = forcePlatform.Trim();
-            if (forcedNorm.StartsWith("lx:", StringComparison.OrdinalIgnoreCase))
+            var forcedLower = forcedNorm.ToLowerInvariant();
+            bool explicitSingle = IsExplicitSingleSource(forcedNorm);
+
+            if (forcedLower.StartsWith("lx:", StringComparison.Ordinal))
             {
                 var scriptId = forcedNorm["lx:".Length..].Trim();
                 var (lxUrl, scriptName) = await _unblockService.TrySpecificLxScriptAsync(scriptId, song, preferLossless, ct, userQuality);
@@ -1727,8 +1789,19 @@ public class AudioPlayerService : IDisposable
                     ApplyResolvedPlaybackInfo(song, displayPlat, lxUrl, lxBadge, isPrefetch);
                     return lxUrl;
                 }
+
+                // 严格单源锁定：指定单个落雪脚本失败时立即停止并提示清晰原因，绝不偷回官方或其他源
+                var srcDisplay = string.IsNullOrWhiteSpace(scriptName) ? "指定洛雪音源" : scriptName;
+                var reason = !string.IsNullOrWhiteSpace(_unblockService.LastFailureReason)
+                    ? _unblockService.LastFailureReason
+                    : "未返回有效完整音频";
+                if (!isPrefetch)
+                {
+                    _lastResolveErrorMessage = $"[{srcDisplay}] 无法播放《{song.Name}》：{reason}";
+                }
+                return null;
             }
-            else if (string.Equals(forcedNorm, "lx_all", StringComparison.OrdinalIgnoreCase))
+            else if (forcedLower == "lx_all")
             {
                 var lxUrl = await _unblockService.TryLxMusicAsync(song, preferLossless, ct, userQuality);
                 if (!string.IsNullOrWhiteSpace(lxUrl))
@@ -1741,11 +1814,40 @@ public class AudioPlayerService : IDisposable
                     ApplyResolvedPlaybackInfo(song, displayPlat, lxUrl, lxBadge, isPrefetch);
                     return lxUrl;
                 }
+
+                // 多脚本全部失败时：纯第三方模式下兜底自带多源并发（仍绝不走官方接口）
+                if (_strictThirdPartyOnly)
+                {
+                    var (fallbackBuiltinUrl, fallbackBuiltinPlat) = await _unblockService.MatchAudioUrlAsync(
+                        song, ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic"], ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+                    if (!string.IsNullOrWhiteSpace(fallbackBuiltinUrl))
+                    {
+                        var fbBadge = _unblockService.FormatResolvedQualityBadge(fallbackBuiltinUrl, song, userQuality);
+                        RecordResolvedSongQuality(song, fallbackBuiltinPlat, userQuality, null, fallbackBuiltinUrl, _unblockService.LastResolvedBitrateKbps, _unblockService.LastResolvedSizeBytes);
+                        ApplyResolvedPlaybackInfo(song, fallbackBuiltinPlat, fallbackBuiltinUrl, fbBadge, isPrefetch);
+                        return fallbackBuiltinUrl;
+                    }
+                    if (!isPrefetch)
+                    {
+                        _lastResolveErrorMessage = $"全部洛雪脚本与自带音源均无法解析《{song.Name}》（纯第三方模式已拦截官方回退）";
+                    }
+                    return null;
+                }
             }
-            else if (string.Equals(forcedNorm, "builtin_all", StringComparison.OrdinalIgnoreCase))
+            else if (forcedLower == "builtin_all")
             {
+                var enabledBuiltIns = _configService.Settings.EnabledMusicSources.Count > 0
+                    ? _configService.Settings.EnabledMusicSources
+                        .Where(s => !s.Equals("lxmusic", StringComparison.OrdinalIgnoreCase) && !s.Equals("custom", StringComparison.OrdinalIgnoreCase))
+                        .ToList()
+                    : new List<string> { "bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic" };
+                if (enabledBuiltIns.Count == 0)
+                {
+                    enabledBuiltIns = ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic"];
+                }
+
                 var (builtinUrl, builtinPlat) = await _unblockService.MatchAudioUrlAsync(
-                    song, ["gdmusic", "pyncmd", "kuwo", "kugou", "migu"], ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+                    song, enabledBuiltIns, ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
                 if (!string.IsNullOrWhiteSpace(builtinUrl))
                 {
                     bool biFlac = builtinUrl.Contains(".flac", StringComparison.OrdinalIgnoreCase) || _unblockService.LastResolvedBitrateKbps > 400;
@@ -1758,11 +1860,20 @@ public class AudioPlayerService : IDisposable
                     }
                     return builtinUrl;
                 }
+                if (_strictThirdPartyOnly)
+                {
+                    if (!isPrefetch)
+                    {
+                        _lastResolveErrorMessage = $"自带多源并发均未能解析《{song.Name}》";
+                    }
+                    return null;
+                }
             }
-            else if (forcedNorm.ToLowerInvariant() is "gdmusic" or "pyncmd" or "kuwo" or "kugou" or "migu" or "custom")
+            else if (forcedLower is "bilibili" or "bili" or "qishui" or "gdmusic" or "pyncmd" or "kuwo" or "kugou" or "migu" or "custom")
             {
+                var targetSource = forcedLower == "bili" ? "bilibili" : forcedLower;
                 var (directForcedUrl, directForcedPlat) = await _unblockService.MatchAudioUrlAsync(
-                    song, [forcedNorm.ToLowerInvariant()], ct, preferLossless, userQuality);
+                    song, [targetSource], ct, preferLossless, userQuality);
                 if (!string.IsNullOrWhiteSpace(directForcedUrl))
                 {
                     var forcedBadge = _unblockService.FormatResolvedQualityBadge(directForcedUrl, song, userQuality);
@@ -1770,18 +1881,57 @@ public class AudioPlayerService : IDisposable
                     ApplyResolvedPlaybackInfo(song, directForcedPlat, directForcedUrl, forcedBadge, isPrefetch);
                     return directForcedUrl;
                 }
+
+                // 严格单源锁定：显式指定单一自带源或自定义 API 失败时，立即停止报错绝不回退官方或其他源
+                if (explicitSingle)
+                {
+                    var srcName = FormatPlatformBadgeDisplay(targetSource);
+                    var reason = !string.IsNullOrWhiteSpace(_unblockService.LastFailureReason)
+                        ? _unblockService.LastFailureReason
+                        : "未返回有效完整音频";
+                    if (!isPrefetch)
+                    {
+                        _lastResolveErrorMessage = $"[{srcName}] 无法播放《{song.Name}》：{reason}";
+                    }
+                    return null;
+                }
             }
 
-            // 指定单一音源未命中该曲时（非 netease/qq/qishui 原生指定），平滑清理定向约束并自动并发其余可用音源兜底
-            if (!string.Equals(forcedNorm, "netease", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(forcedNorm, song.Source, StringComparison.OrdinalIgnoreCase))
+            // 若非显式单源锁定（且非纯第三方锁），才允许向下走多源自动调度
+            if (explicitSingle && !forcedLower.Equals("netease", StringComparison.Ordinal) && !forcedLower.Equals("qq", StringComparison.Ordinal))
             {
                 if (!isPrefetch)
                 {
-                    StatusMessage?.Invoke($"当前指定音源暂无《{song.Name}》，已自动并发切换其他可用音源");
+                    _lastResolveErrorMessage = $"[{FormatPlatformBadgeDisplay(forcedNorm)}] 无法播放《{song.Name}》";
                 }
-                forcePlatform = null;
+                return null;
             }
+            if (_strictThirdPartyOnly && !forcedLower.Equals("netease", StringComparison.Ordinal))
+            {
+                if (!isPrefetch)
+                {
+                    _lastResolveErrorMessage = $"第三方音源未能解析《{song.Name}》";
+                }
+                return null;
+            }
+        }
+        else if (_strictThirdPartyOnly && !isIntlTrack)
+        {
+            // 纯第三方队列锁下即使无显式 forcePlatform，也绝不偷走网易云/QQ 官方 VIP，仅走第三方多源并发
+            var (tpUrl, tpPlat) = await _unblockService.MatchAudioUrlAsync(
+                song, null, ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+            if (!string.IsNullOrWhiteSpace(tpUrl))
+            {
+                var tpBadge = _unblockService.FormatResolvedQualityBadge(tpUrl, song, userQuality);
+                RecordResolvedSongQuality(song, tpPlat, userQuality, null, tpUrl, _unblockService.LastResolvedBitrateKbps, _unblockService.LastResolvedSizeBytes);
+                ApplyResolvedPlaybackInfo(song, tpPlat, tpUrl, tpBadge, isPrefetch);
+                return tpUrl;
+            }
+            if (!isPrefetch)
+            {
+                _lastResolveErrorMessage = $"第三方音源暂未找到《{song.Name}》的可用完整播放源";
+            }
+            return null;
         }
 
         // 1.3 汽水音乐原生直链音源（无加密音频流秒播；方案 A 先播后升级无损）

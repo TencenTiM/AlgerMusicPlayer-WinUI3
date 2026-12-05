@@ -14,6 +14,7 @@ public sealed class ThirdPartyMusicService
     private readonly HttpClient _authedHttpClient;
     private readonly HttpClient _kuwoAppHttpClient;
     private readonly global::AlgerMusicPlayer.WinUI.Services.Auth.PlatformAuthService _platformAuth;
+    private readonly BilibiliService _bilibiliService;
     private readonly SemaphoreSlim _qishuiTokenLock = new(1, 1);
     private string _qishuiClientToken = string.Empty;
     private DateTimeOffset _qishuiTokenExpireUtc = DateTimeOffset.MinValue;
@@ -32,9 +33,12 @@ public sealed class ThirdPartyMusicService
     private string _tidalSessionCountryCode = "US";
     private long _lastKugouTotalVer;
 
-    public ThirdPartyMusicService(global::AlgerMusicPlayer.WinUI.Services.Auth.PlatformAuthService platformAuth)
+    public ThirdPartyMusicService(
+        global::AlgerMusicPlayer.WinUI.Services.Auth.PlatformAuthService platformAuth,
+        BilibiliService bilibiliService)
     {
         _platformAuth = platformAuth;
+        _bilibiliService = bilibiliService;
         _httpClient = new HttpClient(new HttpClientHandler
         {
             AutomaticDecompression = global::System.Net.DecompressionMethods.All,
@@ -77,6 +81,7 @@ public sealed class ThirdPartyMusicService
         sourceKey.ToLowerInvariant() switch
         {
             "tx" or "qq" => ("QQ 音乐专区", "原生曲库 + 账号歌单", "浏览 QQ 音乐分类歌单、巅峰榜单与个人 QQ 歌单，支持原生 songmid 无损直连", "搜索 QQ 音乐单曲、歌手...", true),
+            "bili" or "bilibili" => ("B 站音乐曲库", "DASH 全曲直连", "精选 B 站热歌、Hi-Res 无损、Live 现场、优质翻唱与 ACG 曲目，支持高码率 DASH 全曲播放", "搜索 B 站音乐、歌手、BV 号...", false),
             "qishui" => ("汽水音乐专区", "抖音热歌直通", "同步抖音潮流热歌、精选歌单与病毒式神曲榜，原生无加密音频流秒播", "搜索汽水音乐 / 抖音热歌、BGM...", false),
             "kg" or "kugou" => ("酷狗音乐专区", "原生 Hash 直连", "汇聚酷狗热门歌单与 TOP500 榜单，携带原生 Hash 直取高码率与 FLAC 无损", "搜索酷狗音乐单曲、歌手...", true),
             "kw" or "kuwo" => ("酷我音乐专区", "无损曲库直通", "精选酷我华语、古风、车载 DJ 歌单与热歌榜，原生 RID 直连播放", "搜索酷我音乐单曲、歌手...", true),
@@ -93,6 +98,7 @@ public sealed class ThirdPartyMusicService
         sourceKey.ToLowerInvariant() switch
         {
             "tx" or "qq" => [("hot", "热歌榜"), ("soar", "飙升榜"), ("new", "新歌榜"), ("mainland", "内地榜"), ("hktw", "港台榜")],
+            "bili" or "bilibili" => [("hot", "B站热歌"), ("hires", "Hi-Res无损"), ("live", "现场Live"), ("cover", "优质翻唱"), ("acg", "ACG燃曲")],
             "qishui" => [("hot", "抖音热歌榜"), ("soar", "汽水飙升榜"), ("new", "新歌热播榜"), ("bgm", "爆款BGM榜"), ("west", "欧美流行榜")],
             "kg" or "kugou" => [("hot", "TOP500热歌"), ("soar", "酷狗飙升榜"), ("new", "华语新歌榜"), ("net", "网络红歌榜")],
             "kw" or "kuwo" => [("hot", "酷我热歌榜"), ("soar", "酷我飙升榜"), ("new", "酷我新歌榜"), ("douyin", "抖音热歌榜")],
@@ -236,6 +242,7 @@ public sealed class ThirdPartyMusicService
         var normalized = sourceKey.ToLowerInvariant();
         var list = normalized switch
         {
+            "bili" or "bilibili" => await GetBilibiliBoardSongsAsync(boardKey, ct),
             "tx" or "qq" => await GetQqBoardAsync(boardKey, ct),
             "qishui" => await GetQishuiBoardAsync(boardKey, ct),
             "kg" or "kugou" => await GetKugouBoardAsync(boardKey, ct),
@@ -266,6 +273,7 @@ public sealed class ThirdPartyMusicService
         var normalized = sourceKey.ToLowerInvariant();
         var list = normalized switch
         {
+            "bili" or "bilibili" => await SearchBilibiliSongsAsync(trimmed, page, pageSize, ct),
             "tx" or "qq" => await SearchQqAsync(trimmed, page, pageSize, ct),
             "qishui" => await SearchQishuiAsync(trimmed, page, pageSize, ct),
             "kg" or "kugou" => await SearchKugouAsync(trimmed, page, pageSize, ct),
@@ -1284,7 +1292,9 @@ public sealed class ThirdPartyMusicService
                 ld.TryGetProperty("track_page", out var tp) &&
                 tp.TryGetProperty("audioWithLyricsOption", out var awm) &&
                 awm.ValueKind == global::System.Text.Json.JsonValueKind.Object &&
-                !GetBoolProp(awm, "encrypt"))
+                !GetBoolProp(awm, "encrypt") &&
+                !GetBoolProp(awm, "is_preview") &&
+                !GetBoolProp(awm, "isPreview"))
             {
                 var url = FirstNonEmpty(awm.GetStringProp("url"), awm.GetStringProp("main_url"));
                 if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -3906,16 +3916,15 @@ public sealed class ThirdPartyMusicService
         var albumId = item.GetStringProp("album_id");
         int durationSec = item.GetIntProp("duration");
 
-        var cover = item.GetStringProp("album_sizable_cover");
-        if (string.IsNullOrWhiteSpace(cover) &&
-            item.TryGetProperty("trans_param", out var tp) &&
-            tp.ValueKind == JsonValueKind.Object)
-        {
-            cover = tp.GetStringProp("union_cover");
-        }
+        var cover = FirstNonEmpty(
+            item.GetStringProp("img"),
+            item.TryGetProperty("trans_param", out var tp) && tp.ValueKind == JsonValueKind.Object
+                ? tp.GetStringProp("union_cover")
+                : string.Empty,
+            item.GetStringProp("album_sizable_cover"));
         if (!string.IsNullOrWhiteSpace(cover))
         {
-            cover = cover.Replace("\\/", "/").Replace("{size}", "400");
+            cover = cover.Replace("\\/", "/").Replace("{size}", "400", StringComparison.OrdinalIgnoreCase);
         }
 
         string qualityHint = !string.IsNullOrWhiteSpace(resHash) ? "Hi-Res"
@@ -4016,6 +4025,82 @@ public sealed class ThirdPartyMusicService
         };
 
         var list = new List<SongItem>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 优先使用 wapi.kuwo.cn（自带 500x500 高清封面）；该接口强制限制 rn<=30，并发拉取前 2 页合并去重得 60 首
+        try
+        {
+            async Task<List<SongItem>> FetchWapiPageAsync(int pn)
+            {
+                var pageSongs = new List<SongItem>();
+                var wapiUrl = $"http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId={bangId}&pn={pn}&rn=30";
+                using var req = new HttpRequestMessage(HttpMethod.Get, wapiUrl);
+                req.Headers.Referrer = new Uri("https://www.kuwo.cn/");
+                using var resp = await _httpClient.SendAsync(req, ct);
+                if (!resp.IsSuccessStatusCode) return pageSongs;
+
+                var json = await resp.Content.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("data", out var data) &&
+                    data.ValueKind == JsonValueKind.Object &&
+                    data.TryGetProperty("musicList", out var arr) &&
+                    arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in arr.EnumerateArray())
+                    {
+                        var rid = FirstNonEmpty(item.GetStringProp("rid"), item.GetStringProp("musicrid").Replace("MUSIC_", "", StringComparison.OrdinalIgnoreCase));
+                        var name = GlobalHtmlDecode(item.GetStringProp("name"));
+                        if (string.IsNullOrWhiteSpace(rid) || string.IsNullOrWhiteSpace(name)) continue;
+
+                        var artistRaw = GlobalHtmlDecode(item.GetStringProp("artist"));
+                        var albumName = GlobalHtmlDecode(item.GetStringProp("album"));
+                        int durationSec = item.GetIntProp("duration");
+                        var picUrl = ExtractKuwoSongCoverUrl(item);
+
+                        string qualityHint = GetBoolProp(item, "hasLossless") ? "FLAC"
+                            : item.GetStringProp("track").Length > 0 ? "320k"
+                            : "128k";
+                        if (item.TryGetProperty("songinfo", out var si) && si.ValueKind == JsonValueKind.Object)
+                        {
+                            var fmt = si.GetStringProp("formats");
+                            if (fmt.Contains("ZP", StringComparison.OrdinalIgnoreCase)) qualityHint = "Hi-Res";
+                            else if (fmt.Contains("FLAC", StringComparison.OrdinalIgnoreCase)) qualityHint = "FLAC";
+                            else if (fmt.Contains("MP3H", StringComparison.OrdinalIgnoreCase)) qualityHint = "320k";
+                        }
+
+                        pageSongs.Add(new SongItem
+                        {
+                            Id = $"kw_{rid}",
+                            Name = name,
+                            Artists = SplitArtists(artistRaw),
+                            Album = new AlbumItem { Name = albumName, PicUrl = picUrl },
+                            PicUrl = picUrl,
+                            DurationMs = durationSec * 1000L,
+                            Source = "kuwo",
+                            KuwoRid = rid,
+                            NativeQualityHint = qualityHint
+                        });
+                    }
+                }
+                return pageSongs;
+            }
+
+            var pageTasks = new[] { FetchWapiPageAsync(1), FetchWapiPageAsync(2) };
+            var pages = await Task.WhenAll(pageTasks);
+            foreach (var pSongs in pages)
+            {
+                foreach (var s in pSongs)
+                {
+                    if (seenIds.Add(s.Id)) list.Add(s);
+                }
+            }
+            if (list.Count > 0) return list;
+        }
+        catch
+        {
+        }
+
+        // wapi 失败时回退老接口 kbangserver
         try
         {
             var url = $"http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=50&type=bang&data=content&id={bangId}&show_copyright_off=0&pcmp4=1&isbang=1";
@@ -4033,6 +4118,7 @@ public sealed class ThirdPartyMusicService
                     var albumName = GlobalHtmlDecode(item.GetStringProp("album"));
                     int durationSec = item.GetIntProp("song_duration");
                     if (durationSec <= 0) durationSec = item.GetIntProp("duration");
+                    var picUrl = ExtractKuwoSongCoverUrl(item);
 
                     var formats = item.GetStringProp("formats");
                     string qualityHint = formats.Contains("ZP", StringComparison.OrdinalIgnoreCase) ? "Hi-Res"
@@ -4045,7 +4131,8 @@ public sealed class ThirdPartyMusicService
                         Id = $"kw_{rid}",
                         Name = name,
                         Artists = SplitArtists(artistRaw),
-                        Album = new AlbumItem { Name = albumName },
+                        Album = new AlbumItem { Name = albumName, PicUrl = picUrl },
+                        PicUrl = picUrl,
                         DurationMs = durationSec * 1000L,
                         Source = "kuwo",
                         KuwoRid = rid,
@@ -4058,6 +4145,176 @@ public sealed class ThirdPartyMusicService
         {
         }
         return list;
+    }
+
+    /// <summary>
+    /// 按优先级提取酷我单曲高清封面字段（覆盖 albumpic/pic/pic120/web_albumpic_short/hts_MVPIC/musicPic/artistPic）并自动升级至 500x500
+    /// </summary>
+    private static string ExtractKuwoSongCoverUrl(JsonElement item, string fallback = "")
+    {
+        var direct = FirstNonEmpty(
+            item.GetStringProp("albumpic"),
+            item.GetStringProp("pic"),
+            item.GetStringProp("pic120"),
+            item.GetStringProp("hts_MVPIC"),
+            item.GetStringProp("musicPic"),
+            item.GetStringProp("artistPic"));
+        if (!string.IsNullOrWhiteSpace(direct))
+        {
+            return ImageUriHelper.Normalize(direct, fallback);
+        }
+
+        var shortPic = item.GetStringProp("web_albumpic_short");
+        if (!string.IsNullOrWhiteSpace(shortPic))
+        {
+            var raw = shortPic.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                ? shortPic
+                : $"https://img4.kuwo.cn/star/albumcover/{shortPic.TrimStart('/')}";
+            return ImageUriHelper.Normalize(raw, fallback);
+        }
+
+        return fallback;
+    }
+
+    private async Task<List<SongItem>> GetBilibiliBoardSongsAsync(string boardKey, CancellationToken ct)
+    {
+        var query = boardKey switch
+        {
+            "hires" => "Hi-Res 无损音乐 完整版",
+            "live" => "华语流行 Live 现场版 音乐",
+            "cover" => "高燃翻唱 完整版 音乐",
+            "acg" => "ACG 动漫热歌 完整版 音乐",
+            _ => "热门华语歌曲 完整版 官方MV"
+        };
+        return await SearchBilibiliSongsAsync(query, 1, 30, ct);
+    }
+
+    private async Task<List<SongItem>> SearchBilibiliSongsAsync(string keyword, int page, int pageSize, CancellationToken ct)
+    {
+        var list = new List<SongItem>();
+        try
+        {
+            var videos = await _bilibiliService.SearchVideosAsync(keyword, page, Math.Clamp(pageSize, 10, 40));
+            foreach (var v in videos)
+            {
+                if (string.IsNullOrWhiteSpace(v.Bvid)) continue;
+                int durSec = ParseBilibiliDurationSeconds(v.Duration);
+                if (durSec > 0 && (durSec < 40 || durSec > 15 * 60)) continue;
+
+                var cover = ImageUriHelper.Normalize(v.Pic, string.Empty);
+                list.Add(new SongItem
+                {
+                    Id = $"bili_{v.Bvid}",
+                    Name = v.Title,
+                    Artists = [new ArtistItem { Name = string.IsNullOrWhiteSpace(v.Author) ? "B站UP主" : v.Author }],
+                    Album = new AlbumItem { Name = "B站音频", PicUrl = cover },
+                    PicUrl = cover,
+                    DurationMs = durSec * 1000L,
+                    Source = "bilibili",
+                    BilibiliAid = v.Aid,
+                    BilibiliBvid = v.Bvid,
+                    NativeQualityHint = "DASH"
+                });
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
+    private static int ParseBilibiliDurationSeconds(string? durationText)
+    {
+        if (string.IsNullOrWhiteSpace(durationText)) return 0;
+        var parts = durationText.Trim().Split(':');
+        if (parts.Length == 2 && int.TryParse(parts[0], out int m) && int.TryParse(parts[1], out int s))
+            return m * 60 + s;
+        if (parts.Length == 3 && int.TryParse(parts[0], out int h) && int.TryParse(parts[1], out int m3) && int.TryParse(parts[2], out int s3))
+            return h * 3600 + m3 * 60 + s3;
+        return int.TryParse(durationText.Trim(), out int sec) ? sec : 0;
+    }
+
+    /// <summary>
+    /// 严格按选中音源返回允许展示的曲库白名单（对齐交接文档 4.2 catalogsForSource）
+    /// </summary>
+    public static List<string> GetAllowedCatalogsForSource(
+        string? sourceKey,
+        IReadOnlyList<string>? enabledBuiltInSources = null,
+        IReadOnlyList<string>? lxDeclaredPlatforms = null)
+    {
+        var key = (sourceKey ?? string.Empty).Trim().ToLowerInvariant();
+        if (key is "bilibili" or "bili") return ["bili"];
+        if (key is "kuwo" or "kw") return ["kw"];
+        if (key == "qishui") return ["qishui"];
+        if (key is "kugou" or "kg") return ["kg"];
+        if (key is "migu" or "mg") return ["mg"];
+        if (key is "qq" or "tx") return ["tx"];
+        if (key is "pyncmd" or "wy" or "netease") return ["wy"];
+        if (key == "gdmusic") return ["kw", "tx", "wy"];
+
+        if (key.StartsWith("lx:", StringComparison.OrdinalIgnoreCase) || key == "lx_all")
+        {
+            var allowed = new List<string>();
+            if (lxDeclaredPlatforms != null)
+            {
+                foreach (var p in lxDeclaredPlatforms)
+                {
+                    var norm = p.Trim().ToLowerInvariant() switch
+                    {
+                        "netease" or "wy" => "wy",
+                        "qq" or "tx" or "tencent" => "tx",
+                        "kuwo" or "kw" => "kw",
+                        "kugou" or "kg" => "kg",
+                        "migu" or "mg" => "mg",
+                        _ => string.Empty
+                    };
+                    if (!string.IsNullOrEmpty(norm) && !allowed.Contains(norm))
+                    {
+                        allowed.Add(norm);
+                    }
+                }
+            }
+            return allowed;
+        }
+
+        if (key == "builtin_all")
+        {
+            var result = new List<string>();
+            void AddCat(string c)
+            {
+                if (!result.Contains(c)) result.Add(c);
+            }
+            var enabled = (enabledBuiltInSources != null && enabledBuiltInSources.Count > 0)
+                ? enabledBuiltInSources
+                : ["bilibili", "kuwo", "qishui", "kugou", "migu", "pyncmd", "gdmusic"];
+
+            // 按文档顺序：bili / kw / qishui 优先
+            var orderedSources = enabled
+                .Select(x => x.Trim().ToLowerInvariant())
+                .OrderBy(x => x switch
+                {
+                    "bilibili" => 0,
+                    "kuwo" => 1,
+                    "qishui" => 2,
+                    "gdmusic" => 3,
+                    "kugou" => 4,
+                    "migu" => 5,
+                    "pyncmd" => 6,
+                    _ => 10
+                });
+            foreach (var src in orderedSources)
+            {
+                foreach (var cat in GetAllowedCatalogsForSource(src))
+                {
+                    AddCat(cat);
+                }
+            }
+            if (result.Count == 0) result.AddRange(["bili", "kw", "qishui"]);
+            return result;
+        }
+
+        // custom 等通用源默认开放 5 大中文曲库
+        return ["tx", "wy", "kw", "kg", "mg"];
     }
 
     // ==================== 4. 咪咕音乐 (mg) ====================
@@ -4857,8 +5114,20 @@ public sealed class ThirdPartyMusicService
 
             try
             {
-                var infoUrl = $"http://mobilecdnbj.kugou.com/api/v3/special/info?plat=0&specialid={Uri.EscapeDataString(specialId)}&version=9108";
-                var infoJson = await _httpClient.GetStringAsync(infoUrl, ct);
+                string infoJson = string.Empty;
+                foreach (var scheme in new[] { "https", "http" })
+                {
+                    try
+                    {
+                        var infoUrl = $"{scheme}://mobilecdnbj.kugou.com/api/v3/special/info?plat=0&specialid={Uri.EscapeDataString(specialId)}&version=9108";
+                        infoJson = await _httpClient.GetStringAsync(infoUrl, ct);
+                        if (!string.IsNullOrWhiteSpace(infoJson)) break;
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(infoJson)) throw new InvalidOperationException("empty info");
                 using var infoDoc = JsonDocument.Parse(infoJson);
                 if (infoDoc.RootElement.TryGetProperty("data", out var meta) &&
                     meta.ValueKind == JsonValueKind.Object)
@@ -4885,8 +5154,20 @@ public sealed class ThirdPartyMusicService
             int totalExpected = detail.TrackCount;
             for (int page = 1; page <= 4; page++)
             {
-                var songsUrl = $"http://mobilecdnbj.kugou.com/api/v3/special/song?plat=0&specialid={Uri.EscapeDataString(specialId)}&page={page}&pagesize={pageSize}&version=9108";
-                var songsJson = await _httpClient.GetStringAsync(songsUrl, ct);
+                string songsJson = string.Empty;
+                foreach (var scheme in new[] { "https", "http" })
+                {
+                    try
+                    {
+                        var songsUrl = $"{scheme}://mobilecdnbj.kugou.com/api/v3/special/song?plat=0&specialid={Uri.EscapeDataString(specialId)}&page={page}&pagesize={pageSize}&version=9108";
+                        songsJson = await _httpClient.GetStringAsync(songsUrl, ct);
+                        if (!string.IsNullOrWhiteSpace(songsJson)) break;
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(songsJson)) break;
                 using var songsDoc = JsonDocument.Parse(songsJson);
                 if (!songsDoc.RootElement.TryGetProperty("data", out var dataEl) ||
                     dataEl.ValueKind != JsonValueKind.Object)
@@ -5060,13 +5341,14 @@ public sealed class ThirdPartyMusicService
                                     ? "320k"
                                     : "128k";
 
+                        var songPic = ExtractKuwoSongCoverUrl(item, detail.CoverImgUrl);
                         detail.Tracks.Add(new SongItem
                         {
                             Id = songId,
                             Name = name,
                             Artists = SplitArtists(artistRaw),
-                            Album = new AlbumItem { Name = albumName, PicUrl = detail.CoverImgUrl },
-                            PicUrl = detail.CoverImgUrl,
+                            Album = new AlbumItem { Name = albumName, PicUrl = songPic },
+                            PicUrl = songPic,
                             DurationMs = durationSec * 1000L,
                             Source = "kuwo",
                             KuwoRid = rid,

@@ -11007,11 +11007,29 @@ self.window=self;self.global=self;
     pendingHttpCallbacks.clear();
     requestCounter = 0;
   };
+  var deepFreeze = (obj, seen = new WeakSet()) => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function") || seen.has(obj)) {
+      return obj;
+    }
+    seen.add(obj);
+    try {
+      Object.freeze(obj);
+    } catch {
+    }
+    for (const key of Object.keys(obj)) {
+      try {
+        deepFreeze(obj[key], seen);
+      } catch {
+      }
+    }
+    return obj;
+  };
   var initializeScript = async (script, scriptInfo) => {
     resetWorkerState();
     hardenGlobalScope();
     exposeNodeLikeGlobals();
-    globalThis.lx = createLxApi(scriptInfo);
+    // 对齐官方 user-api-preload.js：递归冻结 globalThis.lx 防止脚本误篡改只读契约
+    globalThis.lx = deepFreeze(createLxApi(scriptInfo));
     // 直接以经典全局脚本模式执行原始脚本（对齐真 LX Node vm 上下文：允许脚本内声明 const lx = globalThis.lx 及非严格写法）
     const scriptUrl = URL.createObjectURL(
       new Blob([String(script || "")], {

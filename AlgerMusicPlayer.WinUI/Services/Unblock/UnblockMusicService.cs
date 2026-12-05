@@ -16,7 +16,7 @@ public class UnblockMusicService
     private readonly ConfigService _configService;
     private readonly HttpClient _httpClient;
 
-    public static readonly string[] AllPlatforms = ["kuwo", "kugou", "migu", "pyncmd", "qq", "joox", "gdmusic"];
+    public static readonly string[] AllPlatforms = ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic", "qq", "joox"];
 
     private const string GdStudioHost = "music.gdstudio.org";
     private const string GdStudioHomeUrl = "https://music.gdstudio.org/";
@@ -36,6 +36,7 @@ public class UnblockMusicService
     public int LastResolvedBitrateKbps { get; private set; }
     public long LastResolvedSizeBytes { get; private set; }
     public string LastResolvedSourceName { get; private set; } = string.Empty;
+    public string LastFailureReason { get; private set; } = string.Empty;
 
     /// <summary>
     /// 音源延迟与可用性快照（Key：migu / kugou / kuwo / pyncmd / gdmusic / custom / netease / lx:{scriptId}）
@@ -77,11 +78,13 @@ public class UnblockMusicService
     {
         var tasks = new List<Task>
         {
+            ProbeBuiltInEndpointAsync("bilibili", "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=music&page=1&page_size=1", ct),
+            ProbeBuiltInEndpointAsync("qishui", "https://music.douyin.com/qishui/share/track?track_id=7279325958268028988", ct),
+            ProbeBuiltInEndpointAsync("kuwo", "http://search.kuwo.cn/r.s?client=kt&all=test&pn=0&rn=1&ft=music&encoding=utf8&rformat=json", ct),
+            ProbeBuiltInEndpointAsync("kugou", "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=test&page=1&pagesize=1", ct),
             ProbeBuiltInEndpointAsync("gdmusic", GdStudioTimeUrl, ct),
             ProbeBuiltInEndpointAsync("migu", GdStudioTimeUrl, ct),
             ProbeBuiltInEndpointAsync("pyncmd", "https://api.vkeys.cn/v2/music/netease", ct),
-            ProbeBuiltInEndpointAsync("kuwo", "http://search.kuwo.cn/r.s?client=kt&all=test&pn=0&rn=1&ft=music&encoding=utf8&rformat=json", ct),
-            ProbeBuiltInEndpointAsync("kugou", "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=test&page=1&pagesize=1", ct),
             ProbeBuiltInEndpointAsync("netease", "https://music.163.com/", ct)
         };
 
@@ -137,6 +140,16 @@ public class UnblockMusicService
             {
                 req.Headers.Referrer = new Uri(GdStudioHomeUrl);
             }
+            else if (probeUrl.Contains("bilibili.com", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri("https://www.bilibili.com/");
+                req.Headers.TryAddWithoutValidation("Cookie", "buvid3=AlgerMusicPlayerWinUI;");
+            }
+            else if (probeUrl.Contains("douyin.com", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Headers.Referrer = new Uri("https://music.douyin.com/");
+                req.Headers.TryAddWithoutValidation("User-Agent", "LunaOpenSDK/1.0.10");
+            }
             using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             sw.Stop();
             int code = (int)resp.StatusCode;
@@ -163,11 +176,13 @@ public class UnblockMusicService
     public static string MapUserQualityToLxQuality(string? userQuality) =>
         (userQuality ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            MusicQualityLevel.Standard or MusicQualityLevel.Higher => "128k",
-            MusicQualityLevel.Exhigh => "320k",
-            MusicQualityLevel.Lossless or MusicQualityLevel.Jyeffect or MusicQualityLevel.Sky => "flac",
-            MusicQualityLevel.Hires or MusicQualityLevel.Jymaster => "flac24bit",
-            _ => "flac24bit"
+            MusicQualityLevel.Standard => "128k",
+            MusicQualityLevel.Higher or MusicQualityLevel.Exhigh => "320k",
+            MusicQualityLevel.Lossless => "flac",
+            MusicQualityLevel.Hires or MusicQualityLevel.Jyeffect => "hires",
+            MusicQualityLevel.Sky => "atmos_plus",
+            MusicQualityLevel.Jymaster => "master",
+            _ => "hires"
         };
 
     public HashSet<string> GetSupportedLxQualities(SongItem song)
@@ -240,12 +255,20 @@ public class UnblockMusicService
     ];
 
     private readonly LxScriptHostService _lxHost;
+    private readonly BilibiliService _bilibiliService;
+    private readonly ThirdPartyMusicService _thirdPartyService;
     private readonly HttpClient _downloadHttpClient;
 
-    public UnblockMusicService(ConfigService configService, LxScriptHostService lxHost)
+    public UnblockMusicService(
+        ConfigService configService,
+        LxScriptHostService lxHost,
+        BilibiliService bilibiliService,
+        ThirdPartyMusicService thirdPartyService)
     {
         _configService = configService;
         _lxHost = lxHost;
+        _bilibiliService = bilibiliService;
+        _thirdPartyService = thirdPartyService;
         _httpClient = new HttpClient
         {
             Timeout = TimeSpan.FromSeconds(10)
@@ -264,6 +287,39 @@ public class UnblockMusicService
     }
 
     /// <summary>
+    /// 清理指定歌曲（或全部）的解灰直链缓存与近期失败记录，供手动热切源/切音质时立即生效
+    /// </summary>
+    public void ClearCacheForSong(SongItem? song = null)
+    {
+        if (song == null)
+        {
+            _resolvedUrlCache.Clear();
+            _failedSources.Clear();
+            _songSourceHint.Clear();
+            return;
+        }
+
+        var songKey = GetSongKey(song);
+        if (string.IsNullOrEmpty(songKey)) return;
+
+        _songSourceHint.TryRemove(songKey, out _);
+        foreach (var k in _resolvedUrlCache.Keys.ToList())
+        {
+            if (k.StartsWith(songKey + "|", StringComparison.OrdinalIgnoreCase))
+            {
+                _resolvedUrlCache.TryRemove(k, out _);
+            }
+        }
+        foreach (var k in _failedSources.Keys.ToList())
+        {
+            if (k.StartsWith(songKey + "|", StringComparison.OrdinalIgnoreCase))
+            {
+                _failedSources.TryRemove(k, out _);
+            }
+        }
+    }
+
+    /// <summary>
     /// 按启用平台顺序（或指定单一平台）解析无版权/试听/无损歌曲的可播放或可下载 URL（真并发竞速）
     /// </summary>
     public async Task<(string? Url, string Platform)> MatchAudioUrlAsync(
@@ -277,6 +333,7 @@ public class UnblockMusicService
         LastResolvedBitrateKbps = 0;
         LastResolvedSizeBytes = 0;
         LastResolvedSourceName = string.Empty;
+        LastFailureReason = string.Empty;
 
         var platforms = preferredPlatforms?.ToList()
             ?? (_configService.Settings.EnabledMusicSources.Count > 0
@@ -298,15 +355,30 @@ public class UnblockMusicService
             }
         }
 
-        // 若请求无损且未强制指定单一音源，保持落雪与 GD 多源在清单中并参与并发竞速
-        if (preferLossless && preferredPlatforms == null)
+        // 按实测可用性重排自由调度优先级：lxMusic > bilibili > qishui > kuwo，将上游频繁 401/500/20028 的 gdmusic/pyncmd/kugou 降级至末尾不阻塞起播
+        if (preferredPlatforms == null)
         {
-            platforms.RemoveAll(p => p.Equals("gdmusic", StringComparison.OrdinalIgnoreCase) ||
-                                     p.Equals("pyncmd", StringComparison.OrdinalIgnoreCase) ||
-                                     (hasEnabledLx && p.Equals("lxmusic", StringComparison.OrdinalIgnoreCase)));
-            if (song.NumericId > 0) platforms.Insert(0, "pyncmd");
-            platforms.Insert(0, "gdmusic");
-            if (hasEnabledLx) platforms.Insert(0, "lxMusic");
+            platforms = platforms
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p.Trim().ToLowerInvariant() switch
+                {
+                    "lxmusic" => 0,
+                    "custom" => 1,
+                    "bilibili" => 2,
+                    "qishui" => 3,
+                    "kuwo" => 4,
+                    "migu" => 5,
+                    "kugou" => 6,
+                    "pyncmd" => 7,
+                    "gdmusic" => 8,
+                    _ => 9
+                })
+                .ToList();
+            if (hasEnabledLx && !platforms.Any(p => p.Equals("lxmusic", StringComparison.OrdinalIgnoreCase)))
+            {
+                platforms.Insert(0, "lxMusic");
+            }
         }
 
         // 去重（不区分大小写）
@@ -656,6 +728,8 @@ public class UnblockMusicService
         {
             string? url = platNorm switch
             {
+                "bilibili" or "bili" => await TryBilibiliAsync(song, ct),
+                "qishui" => await TryQishuiAsync(song, preferLossless, ct, targetQualityLevel),
                 "pyncmd" => await TryPyncmdAsync(song, preferLossless, ct, targetQualityLevel),
                 "kuwo" => await TryKuwoAsync(song, preferLossless, ct, targetQualityLevel),
                 "kugou" => await TryKugouAsync(song, preferLossless, ct, targetQualityLevel),
@@ -669,7 +743,7 @@ public class UnblockMusicService
             };
 
             if (string.IsNullOrWhiteSpace(url)) return null;
-            // lxmusic 内部已在脚本竞速回调中执行过完整曲目校验，避免再次发起 Range 探测消耗一次性直链 Token
+            // lxmusic 内部已在 LxScriptHostService.InvokeMusicUrlOnceAsync 完成音频体积与 Content-Type 校验，避免对一次性 Token 直链二次探测
             if (platNorm != "lxmusic" && !await IsLikelyFullTrackAsync(url, song, ct, info.Size, info.Kbps)) return null;
             sw.Stop();
             RecordSourceLatency(platNorm, (int)sw.ElapsedMilliseconds, true, $"实测解析 {sw.ElapsedMilliseconds}ms");
@@ -683,78 +757,196 @@ public class UnblockMusicService
     }
 
     /// <summary>
-    /// 通过文件体积粗略校验是否为完整歌曲：
-    /// 酷我/酷狗等对受限歌曲会返回几秒钟的“请使用客户端收听”提示音，部分音源会返回 30 秒试听片段，二者体积远小于完整歌曲
+    /// 精准校验音频直链是否有效且非短提示音/试听片段（对齐交接文档 3.1：不误杀低码率完整 AAC 与严格 CDN）
     /// </summary>
     private async Task<bool> IsLikelyFullTrackAsync(
         string url, SongItem song, CancellationToken ct, long knownSizeBytes = 0, int knownKbps = 0)
     {
-        // 无可靠时长（或本身就是短音频）时不做校验
-        if (song.DurationMs < 60_000) return true;
+        if (string.IsNullOrWhiteSpace(url)) return false;
 
         var currentInfo = GetCurrentResolvedInfo();
         if (knownSizeBytes <= 0) knownSizeBytes = currentInfo.Size;
-        if (knownKbps <= 0) knownKbps = currentInfo.Kbps;
 
-        bool isFlac = url.Contains(".flac", StringComparison.OrdinalIgnoreCase) || knownKbps > 400;
-        int assumedKbps = isFlac ? 600 : 128;
-        long minBytes = (long)(song.DurationMs / 1000.0 * assumedKbps * 125 * 0.4);
-
-        // 若上游接口已明确返回真实完整文件字节数且不是需二次跳转校错的 GD 代理路径，直接凭已知体积秒判（省去 1 次 HTTP 往返）
-        if (knownSizeBytes > 0 && !url.Contains("music-proxy.gdstudio.org", StringComparison.OrdinalIgnoreCase))
+        // 若上游接口已明确返回真实完整文件字节数且不是需二次跳转校错的 GD 代理路径，直接凭已知体积秒判
+        if (knownSizeBytes > 0 && song.DurationMs >= 60_000 && !url.Contains("music-proxy.gdstudio.org", StringComparison.OrdinalIgnoreCase))
         {
-            return knownSizeBytes >= minBytes;
-        }
-
-        long size;
-        try
-        {
-            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            probeCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Range = new global::System.Net.Http.Headers.RangeHeaderValue(0, 0);
-            if (url.Contains(GdStudioHost, StringComparison.OrdinalIgnoreCase))
+            long durationSec = song.DurationMs / 1000L;
+            long minBytes = Math.Min(600_000L, Math.Max(320_000L, durationSec * 4000L));
+            if (knownSizeBytes < minBytes)
             {
-                req.Headers.Referrer = new Uri(GdStudioHomeUrl);
-            }
-            else if (url.Contains("qqmusic.qq.com", StringComparison.OrdinalIgnoreCase) || url.Contains("y.qq.com", StringComparison.OrdinalIgnoreCase))
-            {
-                req.Headers.Referrer = new Uri("https://y.qq.com/");
-            }
-            else if (url.Contains("bilivideo", StringComparison.OrdinalIgnoreCase) || url.Contains("hdslb", StringComparison.OrdinalIgnoreCase))
-            {
-                req.Headers.Referrer = new Uri("https://www.bilibili.com/");
-            }
-            else if (url.Contains("douyin", StringComparison.OrdinalIgnoreCase) || url.Contains("byte", StringComparison.OrdinalIgnoreCase))
-            {
-                req.Headers.Referrer = new Uri("https://music.douyin.com/");
-            }
-            using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
-
-            // 405 / 416 表示服务器不支持 Range=0-0 探测，不能据此误杀合法音频流
-            int statusCode = (int)resp.StatusCode;
-            if (statusCode is 405 or 416)
-            {
-                return true;
-            }
-
-            // 拦截 400 / 401 / 403 / 404 / 5xx 等无效状态（如 music-proxy 返回 400 Invalid target URL 或 CDN 403）
-            if (statusCode >= 400)
-            {
+                long kb = Math.Max(1L, knownSizeBytes / 1024L);
+                LastFailureReason = $"返回了短提示音频/试听（仅 {kb} KB），已拦截";
                 return false;
             }
-
-            size = resp.Content.Headers.ContentRange?.Length
-                   ?? (resp.StatusCode == global::System.Net.HttpStatusCode.OK ? resp.Content.Headers.ContentLength ?? 0 : 0);
+            return true;
         }
-        catch
+
+        var (valid, reason, _) = await LxScriptHostService.ValidateAudioStreamSizeAsync(_httpClient, url, song.DurationMs, ct);
+        if (!valid && !string.IsNullOrWhiteSpace(reason))
         {
-            // 整体已取消则视为不合格；单纯探测超时/失败时不阻断播放
-            return !ct.IsCancellationRequested;
+            LastFailureReason = reason;
+        }
+        return valid;
+    }
+
+    /// <summary>
+    /// B 站 DASH 音频兜底源（按交接文档 5.2：搜歌打分筛选完整原版并解析最高码率 DASH 音频流）
+    /// </summary>
+    private async Task<string?> TryBilibiliAsync(SongItem song, CancellationToken ct)
+    {
+        string? bvid = song.BilibiliBvid;
+        long cid = song.BilibiliCid ?? 0;
+
+        if (string.IsNullOrWhiteSpace(bvid))
+        {
+            var title = (song.Name ?? string.Empty).Trim();
+            var artist = song.Artists.FirstOrDefault()?.Name?.Trim() ?? string.Empty;
+            var primaryQuery = string.IsNullOrWhiteSpace(artist) ? title : $"{title} {artist}";
+            var candidates = await _bilibiliService.SearchVideosAsync(primaryQuery, 1, 12);
+            if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(title))
+            {
+                candidates = await _bilibiliService.SearchVideosAsync(title, 1, 12);
+            }
+            if (candidates.Count == 0)
+            {
+                LastFailureReason = "B 站未检索到匹配曲目";
+                return null;
+            }
+
+            var best = PickBestBilibiliCandidate(candidates, title, artist, song.DurationMs);
+            if (best == null || string.IsNullOrWhiteSpace(best.Bvid))
+            {
+                LastFailureReason = "B 站检索结果均为短视频或合集，未命中完整单曲";
+                return null;
+            }
+            bvid = best.Bvid;
+            cid = 0;
         }
 
-        if (size <= 0) return true;
-        return size >= minBytes;
+        if (ct.IsCancellationRequested) return null;
+        var streamUrl = await _bilibiliService.GetAudioStreamUrlAsync(bvid, cid);
+        if (string.IsNullOrWhiteSpace(streamUrl))
+        {
+            LastFailureReason = "B 站 DASH 音频流获取失败";
+            return null;
+        }
+
+        bool isFlac = streamUrl.Contains("30251", StringComparison.OrdinalIgnoreCase) ||
+                      streamUrl.Contains(".flac", StringComparison.OrdinalIgnoreCase);
+        SetResolvedInfo(isFlac ? 999 : 192, 0, "B站音频");
+        return streamUrl;
+    }
+
+    private static BilibiliVideoItem? PickBestBilibiliCandidate(
+        List<BilibiliVideoItem> candidates, string songName, string artistName, long targetDurationMs)
+    {
+        var normSong = NormalizeMatchText(songName);
+        var normArtist = NormalizeMatchText(artistName);
+        int targetSec = targetDurationMs > 0 ? (int)(targetDurationMs / 1000L) : 0;
+
+        string[] bonusWords = ["原版", "无损", "hi-res", "hires", "官方", "mv", "录音棚"];
+        string[] penaltyWords = ["翻唱", "cover", "伴奏", "纯音乐", "教学", "教程", "反应", "reaction", "合集", "串烧", "dj版", "加速", "降调"];
+
+        BilibiliVideoItem? bestItem = null;
+        int bestScore = int.MinValue;
+
+        foreach (var v in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(v.Bvid)) continue;
+            int durSec = ParseBiliDurationSec(v.Duration);
+            // 过滤 <40s 短视频与 >15min 串烧合集
+            if (durSec > 0 && (durSec < 40 || durSec > 15 * 60)) continue;
+
+            var titleLower = (v.Title ?? string.Empty).ToLowerInvariant();
+            var normTitle = NormalizeMatchText(v.Title ?? string.Empty);
+            var normAuthor = NormalizeMatchText(v.Author ?? string.Empty);
+
+            int score = 0;
+            if (!string.IsNullOrEmpty(normSong) && normTitle.Contains(normSong, StringComparison.Ordinal))
+                score += 60;
+            if (!string.IsNullOrEmpty(normArtist) &&
+                (normTitle.Contains(normArtist, StringComparison.Ordinal) || normAuthor.Contains(normArtist, StringComparison.Ordinal)))
+                score += 35;
+
+            foreach (var bw in bonusWords)
+            {
+                if (titleLower.Contains(bw, StringComparison.Ordinal))
+                {
+                    score += 12;
+                    break;
+                }
+            }
+
+            foreach (var pw in penaltyWords)
+            {
+                if (titleLower.Contains(pw, StringComparison.Ordinal) &&
+                    !(songName ?? string.Empty).Contains(pw, StringComparison.OrdinalIgnoreCase))
+                {
+                    score -= 22;
+                }
+            }
+
+            if (targetSec > 0 && durSec > 0)
+            {
+                int diff = Math.Abs(durSec - targetSec);
+                if (diff <= 15) score += 30;
+                else if (diff <= 40) score += 15;
+                else if (diff > 120) score -= 25;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestItem = v;
+            }
+        }
+
+        return bestItem;
+    }
+
+    private static int ParseBiliDurationSec(string? duration)
+    {
+        if (string.IsNullOrWhiteSpace(duration)) return 0;
+        var parts = duration.Trim().Split(':');
+        if (parts.Length == 2 && int.TryParse(parts[0], out int m) && int.TryParse(parts[1], out int s))
+            return m * 60 + s;
+        if (parts.Length == 3 && int.TryParse(parts[0], out int h) && int.TryParse(parts[1], out int m3) && int.TryParse(parts[2], out int s3))
+            return h * 3600 + m3 * 60 + s3;
+        return int.TryParse(duration.Trim(), out int sec) ? sec : 0;
+    }
+
+    /// <summary>
+    /// 汽水直连音源（过滤试听片段，播放请求携带 LunaOpenSDK UA）
+    /// </summary>
+    private async Task<string?> TryQishuiAsync(SongItem song, bool preferLossless, CancellationToken ct, string? targetQualityLevel = null)
+    {
+        string? trackId = song.QishuiTrackId;
+        if (string.IsNullOrWhiteSpace(trackId))
+        {
+            var keyword = BuildSearchKeyword(song);
+            if (string.IsNullOrWhiteSpace(keyword)) return null;
+            var results = await _thirdPartyService.SearchSongsAsync("qishui", keyword, 1, 8, ct);
+            if (results.Count == 0)
+            {
+                LastFailureReason = "汽水曲库未检索到匹配曲目";
+                return null;
+            }
+
+            var durations = results.Select(r => (int)(r.DurationMs / 1000L)).ToList();
+            var picked = results[Math.Max(0, PickIndexByDuration(durations, song.DurationMs))];
+            trackId = picked.QishuiTrackId;
+        }
+
+        if (string.IsNullOrWhiteSpace(trackId)) return null;
+        var (url, kbps, size) = await _thirdPartyService.GetQishuiPlayUrlAsync(trackId, preferLossless, ct, targetQualityLevel);
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            LastFailureReason = "汽水直连未返回可用无加密完整音频";
+            return null;
+        }
+
+        SetResolvedInfo(kbps > 0 ? kbps : 160, size, "汽水音乐");
+        return url;
     }
 
     /// <summary>
@@ -852,27 +1044,10 @@ public class UnblockMusicService
     }
 
     /// <summary>
-    /// 酷我音乐 (Kuwo) 音源匹配与解析（原生 KuwoRid 优先直连免搜索，支持指定音质或优先 FLAC 无损）
+    /// 酷我音乐 (Kuwo) 音源匹配与解析（对齐交接文档 5.1：跳过已被拒的 format=flac|mp3，直连 format=mp3，VIP 181KB 试听交由体积校验拦截）
     /// </summary>
     private async Task<string?> TryKuwoAsync(SongItem song, bool preferLossless, CancellationToken ct, string? targetQualityLevel = null)
     {
-        if (!string.IsNullOrWhiteSpace(song.KuwoRid))
-        {
-            var directGdKuwo = await TryGdStudioDirectUrlByIdAsync(song.KuwoRid, "kuwo", preferLossless, ct, targetQualityLevel);
-            if (!string.IsNullOrWhiteSpace(directGdKuwo))
-            {
-                return directGdKuwo;
-            }
-        }
-        else if (preferLossless || !string.IsNullOrWhiteSpace(targetQualityLevel))
-        {
-            var gdKuwoUrl = await TryGdStudioSourceAsync(song, "kuwo", preferLossless, ct, targetQualityLevel);
-            if (!string.IsNullOrWhiteSpace(gdKuwoUrl))
-            {
-                return gdKuwoUrl;
-            }
-        }
-
         string? musicRid = song.KuwoRid;
         if (string.IsNullOrWhiteSpace(musicRid))
         {
@@ -885,6 +1060,7 @@ public class UnblockMusicService
 
             if (!doc.RootElement.TryGetProperty("abslist", out var abslist) || abslist.ValueKind != JsonValueKind.Array || abslist.GetArrayLength() == 0)
             {
+                LastFailureReason = "酷我未检索到匹配曲目";
                 return null;
             }
 
@@ -896,22 +1072,20 @@ public class UnblockMusicService
         }
         if (string.IsNullOrWhiteSpace(musicRid)) return null;
 
-        string[] formats = preferLossless ? ["flac|mp3", "mp3"] : ["mp3"];
-        foreach (var fmt in formats)
+        try
         {
-            try
+            var playEndpoint = $"http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_{musicRid}";
+            var playUrl = (await _httpClient.GetStringAsync(playEndpoint, ct)).Trim();
+            if (playUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
-                var playEndpoint = $"http://antiserver.kuwo.cn/anti.s?type=convert_url&format={fmt}&response=url&rid=MUSIC_{musicRid}";
-                var playUrl = (await _httpClient.GetStringAsync(playEndpoint, ct)).Trim();
-                if (playUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    return playUrl;
-                }
+                SetResolvedInfo(320, 0, "酷我音乐");
+                return playUrl;
             }
-            catch
-            {
-                // 尝试下一个格式
-            }
+            LastFailureReason = $"酷我接口拒绝返回播放链接 ({playUrl})";
+        }
+        catch (Exception ex)
+        {
+            LastFailureReason = $"酷我解析异常：{ex.Message}";
         }
 
         return null;
@@ -1214,7 +1388,7 @@ public class UnblockMusicService
             s.ActiveLxMusicApiId,
             song,
             lxPrefer,
-            u => IsLikelyFullTrackAsync(u, song, ct),
+            null,
             ct,
             acceptLossyImmediately: allowFastStart);
         sw.Stop();
@@ -1251,7 +1425,7 @@ public class UnblockMusicService
             script,
             song,
             lxPrefer,
-            u => IsLikelyFullTrackAsync(u, song, ct),
+            null,
             ct);
         sw.Stop();
 
@@ -1260,9 +1434,10 @@ public class UnblockMusicService
             if (!ct.IsCancellationRequested)
             {
                 var (_, _, err) = _lxHost.GetScriptDiagnostics(script.Id);
-                RecordSourceLatency($"lx:{script.Id}", -1, false, err ?? "未返回有效地址");
+                LastFailureReason = err ?? "未返回有效完整音频地址";
+                RecordSourceLatency($"lx:{script.Id}", -1, false, LastFailureReason);
             }
-            return (null, string.Empty);
+            return (null, script.Name);
         }
 
         var (_, diagMs, _) = _lxHost.GetScriptDiagnostics(script.Id);

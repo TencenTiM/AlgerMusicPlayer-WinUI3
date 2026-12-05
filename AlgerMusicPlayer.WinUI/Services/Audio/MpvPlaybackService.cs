@@ -27,6 +27,7 @@ public sealed class MpvLoadRequest
 {
     public string FilePath { get; set; } = string.Empty;
     public string? HttpReferrer { get; set; }
+    public string? HttpUserAgent { get; set; }
     public bool ShouldPlay { get; set; } = true;
     public double SeekTimeSeconds { get; set; }
     public float Volume { get; set; } = 1.0f;
@@ -272,10 +273,14 @@ public sealed class MpvPlaybackService : IDisposable
             ? request.SeekTimeSeconds.ToString("F2", global::System.Globalization.CultureInfo.InvariantCulture)
             : "none";
         // 并发下发播放参数并在 loadfile 前写入 start，避免流先从 00:00 缓冲再二次 Seek
+        var effectiveUa = string.IsNullOrWhiteSpace(request.HttpUserAgent)
+            ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            : request.HttpUserAgent;
         await Task.WhenAll(
             SetPropertyAsync("volume", Math.Round(request.Volume * 100.0, 2)),
             SetPropertyAsync("speed", Math.Round(request.PlaybackRate, 2)),
             SetPropertyAsync("referrer", request.HttpReferrer ?? string.Empty),
+            SetPropertyAsync("user-agent", effectiveUa),
             SetPropertyAsync("start", startProp),
             ApplyEqAsync(request.EqEnabled, request.EqBandGains)
         );

@@ -399,8 +399,9 @@ public class AppSettings
     public ProxyConfig Proxy { get; set; } = new();
 
     // 音源解灰与落雪/自定义插件配置
+    public int MusicSourcesSchemaVersion { get; set; } = 0;
     public bool EnableMusicUnblock { get; set; } = true;
-    public List<string> EnabledMusicSources { get; set; } = ["migu", "kugou", "kuwo", "pyncmd", "gdmusic"];
+    public List<string> EnabledMusicSources { get; set; } = ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic"];
     public string CustomUnblockApiUrl { get; set; } = string.Empty;
     public string CustomApiPluginName { get; set; } = string.Empty;
     public List<LxScriptItem> LxMusicScripts { get; set; } = [];

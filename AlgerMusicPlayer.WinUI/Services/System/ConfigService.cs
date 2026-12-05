@@ -91,6 +91,30 @@ public class ConfigService
             Settings.DownloadPath = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "AlgerMusicPlayer");
         }
+
+        // 配置迁移 v1：自动将高可用内置源 bilibili（B 站 DASH）与 qishui（汽水直连）插入老用户解灰列表队首
+        if (Settings.MusicSourcesSchemaVersion < 1)
+        {
+            Settings.EnabledMusicSources ??= [];
+            var migrated = new List<string>();
+            void AddUnique(string key)
+            {
+                if (!migrated.Any(x => x.Equals(key, StringComparison.OrdinalIgnoreCase)))
+                {
+                    migrated.Add(key);
+                }
+            }
+            AddUnique("bilibili");
+            AddUnique("qishui");
+            AddUnique("kuwo");
+            foreach (var existing in Settings.EnabledMusicSources)
+            {
+                if (!string.IsNullOrWhiteSpace(existing)) AddUnique(existing.Trim());
+            }
+            Settings.EnabledMusicSources = migrated;
+            Settings.MusicSourcesSchemaVersion = 1;
+            SaveSettingsSync();
+        }
     }
 
     public async Task SaveSettingsAsync()

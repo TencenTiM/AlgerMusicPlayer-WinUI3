@@ -315,7 +315,28 @@ internal static class ImageUriHelper
                 return fallback;
             }
 
-            return uri.AbsoluteUri;
+            var absolute = uri.AbsoluteUri;
+            // 修复酷我封面 CDN HTTPS 证书域名不匹配（img1~4.kwcdn.kuwo.cn -> img1~4.kuwo.cn）并升级至 500x500 高清封面
+            if (absolute.Contains(".kwcdn.kuwo.cn/", StringComparison.OrdinalIgnoreCase))
+            {
+                absolute = absolute.Replace(".kwcdn.kuwo.cn/", ".kuwo.cn/", StringComparison.OrdinalIgnoreCase);
+            }
+            if (absolute.Contains("kuwo.cn", StringComparison.OrdinalIgnoreCase))
+            {
+                if (absolute.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    absolute = "https://" + absolute["http://".Length..];
+                }
+                absolute = absolute
+                    .Replace("/star/albumcover/120/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                    .Replace("/star/albumcover/240/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                    .Replace("/star/albumcover/300/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                    .Replace("/albumcover/120/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                    .Replace("/albumcover/240/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                    .Replace("/albumcover/300/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return absolute;
         }
 
         if (uri.Scheme.Equals("ms-appx", StringComparison.OrdinalIgnoreCase) ||
@@ -662,8 +683,11 @@ public partial class SongItem : ObservableObject
         if (normalized.Contains("kugou.com", StringComparison.OrdinalIgnoreCase))
             return normalized.Replace("/stdmusic/400/", "/stdmusic/150/", StringComparison.OrdinalIgnoreCase);
         if (normalized.Contains("kuwo.cn", StringComparison.OrdinalIgnoreCase))
-            return normalized.Replace("/albumcover/500/", "/albumcover/120/", StringComparison.OrdinalIgnoreCase)
-                             .Replace("/albumcover/300/", "/albumcover/120/", StringComparison.OrdinalIgnoreCase);
+            return normalized.Replace("/star/albumcover/120/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/star/albumcover/240/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/albumcover/120/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/albumcover/240/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/albumcover/300/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase);
         if (normalized.Contains("douyinpic.com", StringComparison.OrdinalIgnoreCase))
             return normalized.Replace("resize:300:300", "resize:150:150", StringComparison.OrdinalIgnoreCase);
         if (normalized.Contains("mzstatic.com", StringComparison.OrdinalIgnoreCase))
@@ -739,7 +763,10 @@ public partial class SongItem : ObservableObject
         if (normalized.Contains("kugou.com", StringComparison.OrdinalIgnoreCase))
             return normalized.Replace("/stdmusic/150/", "/stdmusic/400/", StringComparison.OrdinalIgnoreCase);
         if (normalized.Contains("kuwo.cn", StringComparison.OrdinalIgnoreCase))
-            return normalized.Replace("/albumcover/120/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+            return normalized.Replace("/star/albumcover/120/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/star/albumcover/240/", "/star/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/albumcover/120/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
+                             .Replace("/albumcover/240/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase)
                              .Replace("/albumcover/300/", "/albumcover/500/", StringComparison.OrdinalIgnoreCase);
         if (normalized.Contains("douyinpic.com", StringComparison.OrdinalIgnoreCase))
             return normalized.Replace("resize:150:150", "resize:500:500", StringComparison.OrdinalIgnoreCase)
@@ -1080,6 +1107,7 @@ public partial class LxScriptItem : ObservableObject
             if (SetProperty(ref _statusDetail, value))
             {
                 OnPropertyChanged(nameof(LatencyTooltipText));
+                NotifyApiKeyUiChanged();
             }
         }
     }
@@ -1105,7 +1133,119 @@ public partial class LxScriptItem : ObservableObject
         OnPropertyChanged(nameof(LatencyBadgeBackground));
         OnPropertyChanged(nameof(LatencyBadgeForeground));
         OnPropertyChanged(nameof(LatencyTooltipText));
+        NotifyApiKeyUiChanged();
     }
+
+    public void NotifyApiKeyUiChanged()
+    {
+        OnPropertyChanged(nameof(NeedsApiKeyUi));
+        OnPropertyChanged(nameof(ApiKeyButtonVisibility));
+        OnPropertyChanged(nameof(ApiKeyButtonText));
+        OnPropertyChanged(nameof(RefreshOnlineButtonVisibility));
+        OnPropertyChanged(nameof(DisplayMeta));
+    }
+
+    private static readonly global::System.Text.RegularExpressions.Regex InlineApiKeyDeclRegex =
+        new(@"(?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*[""']", global::System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly global::System.Text.RegularExpressions.Regex InlineApiKeyFilledRegex =
+        new(@"(?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*[""']([^""']+)[""']", global::System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// 按需判定当前脚本是否支持或需要配置卡密（仅满足任一条件才显示「填卡密/改卡密」，不污染免卡密脚本）
+    /// </summary>
+    public static bool ScriptSupportsOrNeedsApiKey(string? scriptContent, string? sourceUrl, string? statusDetail, int? latencyMs)
+    {
+        if (!string.IsNullOrWhiteSpace(scriptContent) && InlineApiKeyDeclRegex.IsMatch(scriptContent))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(sourceUrl) &&
+            Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var uri) &&
+            !string.IsNullOrEmpty(uri.Query))
+        {
+            var q = uri.Query;
+            if (q.Contains("key=", StringComparison.OrdinalIgnoreCase) ||
+                q.Contains("apikey=", StringComparison.OrdinalIgnoreCase) ||
+                q.Contains("api_key=", StringComparison.OrdinalIgnoreCase) ||
+                q.Contains("token=", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(statusDetail))
+        {
+            var d = statusDetail;
+            if (d.Contains("卡密", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("密钥", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("赞助", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("鉴权", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("授权", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("apikey", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("api_key", StringComparison.OrdinalIgnoreCase) ||
+                d.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                (latencyMs is < 0 && (d.Contains("401", StringComparison.Ordinal) || d.Contains("403", StringComparison.Ordinal))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool ScriptHasConfiguredApiKey(string? scriptContent, string? sourceUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(sourceUrl) &&
+            Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var uri) &&
+            !string.IsNullOrEmpty(uri.Query))
+        {
+            var query = uri.Query.TrimStart('?');
+            foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = pair.IndexOf('=');
+                if (eq <= 0) continue;
+                var k = Uri.UnescapeDataString(pair[..eq]).Trim();
+                var v = Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
+                if ((k.Equals("key", StringComparison.OrdinalIgnoreCase) ||
+                     k.Equals("apikey", StringComparison.OrdinalIgnoreCase) ||
+                     k.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
+                     k.Equals("token", StringComparison.OrdinalIgnoreCase)) &&
+                    !string.IsNullOrWhiteSpace(v))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(scriptContent))
+        {
+            var m = InlineApiKeyFilledRegex.Match(scriptContent);
+            if (m.Success && !string.IsNullOrWhiteSpace(m.Groups[1].Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public bool NeedsApiKeyUi => ScriptSupportsOrNeedsApiKey(ScriptContent, SourceUrl, _statusDetail, _latencyMs);
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Visibility ApiKeyButtonVisibility =>
+        NeedsApiKeyUi ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string ApiKeyButtonText => ScriptHasConfiguredApiKey(ScriptContent, SourceUrl) ? "改卡密" : "填卡密";
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Visibility RefreshOnlineButtonVisibility =>
+        !string.IsNullOrWhiteSpace(SourceUrl) && SourceUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? Microsoft.UI.Xaml.Visibility.Visible
+            : Microsoft.UI.Xaml.Visibility.Collapsed;
 
     [global::System.Text.Json.Serialization.JsonIgnore]
     public string LatencyBadgeText => _isTestingLatency
@@ -1132,8 +1272,8 @@ public partial class LxScriptItem : ObservableObject
             if (_isTestingLatency) return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(30, 148, 163, 184));
             return _latencyMs switch
             {
-                >= 0 and < 500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(34, 34, 197, 94)),
-                >= 500 and < 1500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(36, 245, 158, 11)),
+                >= 0 and < 450 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(34, 34, 197, 94)),
+                >= 450 and <= 1200 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(36, 245, 158, 11)),
                 _ => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(36, 239, 68, 68))
             };
         }
@@ -1147,8 +1287,8 @@ public partial class LxScriptItem : ObservableObject
             if (_isTestingLatency) return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 148, 163, 184));
             return _latencyMs switch
             {
-                >= 0 and < 500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94)),
-                >= 500 and < 1500 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11)),
+                >= 0 and < 450 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94)),
+                >= 450 and <= 1200 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11)),
                 _ => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68))
             };
         }

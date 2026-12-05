@@ -82,6 +82,11 @@ public sealed class LxScriptHostService : IDisposable
         if (!string.IsNullOrWhiteSpace(scriptId))
         {
             _runners.TryRemove(scriptId, out _);
+            PostToHost(new JsonObject
+            {
+                ["cmd"] = "dispose",
+                ["scriptId"] = scriptId
+            });
         }
     }
 
@@ -290,11 +295,19 @@ public sealed class LxScriptHostService : IDisposable
         else if (script != null && !string.IsNullOrWhiteSpace(script.ScriptContent))
         {
             var content = script.ScriptContent;
+            // 优先静态匹配 MUSIC_QUALITY / sources 配置块中的平台声明，避免注释或杂项字符串造成误判
+            var blockMatch = global::System.Text.RegularExpressions.Regex.Match(
+                content,
+                @"(?:MUSIC_QUALITY|sources)\s*[:=]\s*\{[\s\S]{0,2000}?\}",
+                global::System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var scanScope = blockMatch.Success ? blockMatch.Value : content;
+
             foreach (var key in knownPlatforms)
             {
-                if (content.Contains($"\"{key}\"", StringComparison.OrdinalIgnoreCase) ||
-                    content.Contains($"'{key}'", StringComparison.OrdinalIgnoreCase) ||
-                    content.Contains($"{key}:", StringComparison.OrdinalIgnoreCase))
+                if (global::System.Text.RegularExpressions.Regex.IsMatch(
+                        scanScope,
+                        $@"(?:[""']{key}[""']|\b{key}\b)\s*:",
+                        global::System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 {
                     platforms.Add(key);
                 }
@@ -378,7 +391,10 @@ public sealed class LxScriptHostService : IDisposable
         if (state == null || state.Sources.ValueKind != JsonValueKind.Object) return (null, "");
 
         var nativeLxSource = MapSongSourceToLxKey(song.Source);
-        bool wantsLossless = preferQuality.StartsWith("flac", StringComparison.OrdinalIgnoreCase);
+        bool wantsLossless = preferQuality.StartsWith("flac", StringComparison.OrdinalIgnoreCase) ||
+                             preferQuality.Equals("hires", StringComparison.OrdinalIgnoreCase) ||
+                             preferQuality.Equals("master", StringComparison.OrdinalIgnoreCase) ||
+                             preferQuality.StartsWith("atmos", StringComparison.OrdinalIgnoreCase);
 
         // 收集该脚本支持 musicUrl 的全部子源并按匹配度与无损能力排序
         var candidates = new List<(string Key, JsonElement Cfg, int Score)>();
@@ -484,17 +500,29 @@ public sealed class LxScriptHostService : IDisposable
         state.LastMusicUrl = null;
         if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return null;
 
-        return await ResolveAudioUrlAsync(url, ct);
+        var finalUrl = await ResolveAudioUrlAsync(url, ct);
+        if (string.IsNullOrWhiteSpace(finalUrl)) return null;
+
+        // 执行防短提示音 / 试听广告与非音频内容校验（对齐交接文档 3.1）
+        var (valid, reason, _) = await ValidateAudioStreamSizeAsync(_httpClient, finalUrl, song.DurationMs, ct);
+        if (!valid)
+        {
+            state.LastError = string.IsNullOrWhiteSpace(reason) ? "音频直链校验未通过" : reason;
+            return null;
+        }
+
+        return finalUrl;
     }
 
     private static List<string> BuildQualityFallbackChain(
         JsonElement srcCfg, SongItem song, string source, string preferQuality)
     {
-        string[] order = preferQuality switch
+        string[] order = (preferQuality ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "master" => ["master", "flac24bit", "hires", "flac", "320k", "128k"],
-            "flac24bit" or "hires" => ["flac24bit", "hires", "master", "flac", "320k", "128k"],
-            "flac" => ["flac", "flac24bit", "hires", "320k", "128k"],
+            "master" => ["master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k"],
+            "atmos_plus" or "atmos" or "dolby" => ["atmos_plus", "atmos", "master", "hires", "flac24bit", "flac", "320k", "128k"],
+            "flac24bit" or "hires" => ["hires", "flac24bit", "master", "flac", "320k", "128k"],
+            "flac" => ["flac", "hires", "flac24bit", "320k", "128k"],
             "320k" => ["320k", "128k"],
             _ => ["128k"]
         };
@@ -513,7 +541,7 @@ public sealed class LxScriptHostService : IDisposable
 
         if (result.Count == 0)
         {
-            var anySupported = new[] { "master", "flac24bit", "hires", "flac", "320k", "128k" }
+            var anySupported = new[] { "master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k" }
                 .FirstOrDefault(q => HasArrayValue(srcCfg, "qualitys", q));
             if (anySupported != null) result.Add(anySupported);
         }
@@ -531,7 +559,7 @@ public sealed class LxScriptHostService : IDisposable
         };
 
     /// <summary>
-    /// 同步无阻塞查询当前已启用落雪脚本对指定歌曲支持的音质标识集合（128k / 320k / flac / flac24bit）
+    /// 同步无阻塞查询当前已启用落雪脚本对指定歌曲支持的音质标识集合（全音质白名单 128k ~ master，严禁发并发探测请求以防 429）
     /// </summary>
     public HashSet<string> GetSupportedQualitiesForSong(IReadOnlyList<LxScriptItem>? allScripts, SongItem song)
     {
@@ -540,7 +568,7 @@ public sealed class LxScriptHostService : IDisposable
 
         var nativeKey = MapSongSourceToLxKey(song.Source);
         bool restrictToNative = nativeKey != "wy";
-        string[] knownQualities = ["128k", "320k", "flac", "flac24bit"];
+        string[] knownQualities = ["128k", "320k", "flac", "flac24bit", "hires", "atmos", "atmos_plus", "master"];
 
         foreach (var script in allScripts)
         {
@@ -550,23 +578,25 @@ public sealed class LxScriptHostService : IDisposable
                 state.Initialized &&
                 state.Sources.ValueKind == JsonValueKind.Object)
             {
-                if (restrictToNative)
+                int addedForNative = 0;
+                if (restrictToNative &&
+                    state.Sources.TryGetProperty(nativeKey, out var nativeCfg) &&
+                    HasArrayValue(nativeCfg, "actions", "musicUrl"))
                 {
-                    if (state.Sources.TryGetProperty(nativeKey, out var cfg) &&
-                        HasArrayValue(cfg, "actions", "musicUrl"))
+                    foreach (var q in knownQualities)
                     {
-                        foreach (var q in knownQualities)
+                        if (HasArrayValue(nativeCfg, "qualitys", q))
                         {
-                            if (HasArrayValue(cfg, "qualitys", q))
-                            {
-                                result.Add(q);
-                            }
+                            result.Add(q);
+                            addedForNative++;
                         }
                     }
                 }
-                else
+
+                // 若歌曲无对应原生平台支持（或本身为 wy 跨源匹配），回退汇总该脚本所有声明平台的 qualitys
+                if (!restrictToNative || addedForNative == 0)
                 {
-                    foreach (var key in new[] { "tx", "kg", "kw", "mg", "wy" })
+                    foreach (var key in new[] { "wy", "tx", "kw", "kg", "mg" })
                     {
                         if (!state.Sources.TryGetProperty(key, out var cfg) ||
                             !HasArrayValue(cfg, "actions", "musicUrl"))
@@ -714,10 +744,14 @@ public sealed class LxScriptHostService : IDisposable
             };
 
             // 仅计时实际请求阶段，避免把首次 Worker 启动耗时算作网络延迟
+            // 按文档 3.2：按 wy/tx/kw/kg/mg 优先级选取声明支持的前 2 个平台发起真实 musicUrl 请求，并严格做音频流体积校验防短提示音误报绿灯
             sw.Restart();
             string? resolvedUrl = null;
-            foreach (var srcKey in new[] { "tx", "wy", "kw", "kg", "mg" })
+            string? lastReason = null;
+            int attemptedPlatforms = 0;
+            foreach (var srcKey in new[] { "wy", "tx", "kw", "kg", "mg" })
             {
+                if (attemptedPlatforms >= 2) break;
                 if (!state.Sources.TryGetProperty(srcKey, out var cfg) || !HasArrayValue(cfg, "actions", "musicUrl"))
                     continue;
                 if (srcKey is "kg" or "mg")
@@ -725,10 +759,13 @@ public sealed class LxScriptHostService : IDisposable
                     if (!await _thirdPartyService.EnsurePlatformMetaAsync(probeSong, srcKey, testCts.Token))
                         continue;
                 }
-                var q = new[] { "320k", "128k", "flac", "flac24bit", "hires" }
+                attemptedPlatforms++;
+                var q = new[] { "320k", "128k", "flac", "flac24bit", "hires", "master" }
                     .FirstOrDefault(x => HasArrayValue(cfg, "qualitys", x)) ?? "128k";
+                state.LastError = null;
                 resolvedUrl = await InvokeMusicUrlOnceAsync(script.Id, state, probeSong, srcKey, q, testCts.Token);
                 if (!string.IsNullOrWhiteSpace(resolvedUrl)) break;
+                if (!string.IsNullOrWhiteSpace(state.LastError)) lastReason = state.LastError;
             }
             sw.Stop();
 
@@ -737,12 +774,15 @@ public sealed class LxScriptHostService : IDisposable
                 int ms = (int)Math.Max(1, sw.ElapsedMilliseconds);
                 state.LastLatencyMs = ms;
                 state.LastError = null;
-                return (true, ms, $"解析可用 · 延迟 {ms}ms");
+                return (true, ms, $"直链已验证 · 延迟 {ms}ms");
             }
 
-            var detail = !string.IsNullOrWhiteSpace(state.LastError)
-                ? state.LastError!
-                : "脚本已初始化，但未返回有效播放地址（可能接口失效或需鉴权）";
+            var detail = !string.IsNullOrWhiteSpace(lastReason)
+                ? lastReason!
+                : (!string.IsNullOrWhiteSpace(state.LastError)
+                    ? state.LastError!
+                    : "脚本已初始化，但未返回有效完整音频链接（可能额度用完、接口失效或需卡密）");
+            state.LastError = detail;
             state.LastLatencyMs = -1;
             return (false, -1, detail);
         }
@@ -754,6 +794,332 @@ public sealed class LxScriptHostService : IDisposable
         {
             return (false, -1, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// 精准校验音频直链是否有效且非短提示音/试听广告（对齐交接文档 3.1 validateAudioStreamSize，绝不误杀高音质与严格 CDN）
+    /// </summary>
+    public static async Task<(bool IsValid, string? FailureReason, long? TotalBytes)> ValidateAudioStreamSizeAsync(
+        HttpClient httpClient, string url, long durationMs, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "无效的音频链接", null);
+        }
+
+        try
+        {
+            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            probeCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            string currentUrl = url;
+            HttpResponseMessage? resp = null;
+            try
+            {
+                for (int hop = 0; hop <= 5; hop++)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                    req.Headers.Range = new global::System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                    req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
+                    ApplyRefererForAudioUrl(req, currentUrl);
+
+                    resp?.Dispose();
+                    resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
+                    int code = (int)resp.StatusCode;
+
+                    if (hop < 5 && code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null)
+                    {
+                        var nextUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(new Uri(currentUrl), resp.Headers.Location);
+                        currentUrl = nextUri.AbsoluteUri;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (resp == null) return (true, null, null);
+                int statusCode = (int)resp.StatusCode;
+
+                // 405 / 416 表示服务器不支持 Range=0-0，直接放行绝不误杀
+                if (statusCode is 405 or 416)
+                {
+                    return (true, null, null);
+                }
+
+                if (statusCode >= 400)
+                {
+                    return (false, $"音频链接不可用 (HTTP {statusCode})", null);
+                }
+
+                var contentType = resp.Content.Headers.ContentType?.MediaType ?? string.Empty;
+                if (contentType.Contains("text/html", StringComparison.OrdinalIgnoreCase) ||
+                    contentType.Contains("application/json", StringComparison.OrdinalIgnoreCase) ||
+                    contentType.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, $"返回了非音频内容 ({contentType})", null);
+                }
+
+                long? totalBytes = resp.Content.Headers.ContentRange?.Length;
+                if (!totalBytes.HasValue && resp.StatusCode == global::System.Net.HttpStatusCode.OK)
+                {
+                    totalBytes = resp.Content.Headers.ContentLength;
+                }
+
+                // 无法得知总字节数或歌曲原时长 < 60s 时放行
+                if (!totalBytes.HasValue || totalBytes.Value <= 0 || durationMs < 60_000)
+                {
+                    return (true, null, totalBytes);
+                }
+
+                long durationSec = durationMs / 1000L;
+                long minBytes = Math.Min(600_000L, Math.Max(320_000L, durationSec * 4000L));
+                if (totalBytes.Value < minBytes)
+                {
+                    long kb = Math.Max(1L, totalBytes.Value / 1024L);
+                    return (false, $"返回了短提示音频/试听（仅 {kb} KB），可能公益额度已用完或需赞助版卡密", totalBytes);
+                }
+
+                return (true, null, totalBytes);
+            }
+            finally
+            {
+                resp?.Dispose();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (false, "请求已取消", null);
+        }
+        catch
+        {
+            // 网络探测超时或瞬时错误放行，不误杀高音质和严格 CDN
+            return (true, null, null);
+        }
+    }
+
+    private static void ApplyRefererForAudioUrl(HttpRequestMessage req, string url)
+    {
+        if (url.Contains("126.net", StringComparison.OrdinalIgnoreCase) || url.Contains("163.com", StringComparison.OrdinalIgnoreCase))
+            req.Headers.Referrer = new Uri("https://music.163.com/");
+        else if (url.Contains("qq.com", StringComparison.OrdinalIgnoreCase))
+            req.Headers.Referrer = new Uri("https://y.qq.com/");
+        else if (url.Contains("bilivideo", StringComparison.OrdinalIgnoreCase) || url.Contains("hdslb", StringComparison.OrdinalIgnoreCase))
+            req.Headers.Referrer = new Uri("https://www.bilibili.com/");
+        else if (url.Contains("douyin", StringComparison.OrdinalIgnoreCase) || url.Contains("byte", StringComparison.OrdinalIgnoreCase))
+            req.Headers.Referrer = new Uri("https://music.douyin.com/");
+        else if (url.Contains("music.gdstudio.org", StringComparison.OrdinalIgnoreCase))
+            req.Headers.Referrer = new Uri("https://music.gdstudio.org/");
+    }
+
+    /// <summary>
+    /// 安全更新或追加 URL 的 ?key= 查询参数（保持原有其他参数完整）
+    /// </summary>
+    public static string ApplyQueryKeyToUrl(string sourceUrl, string apiKey)
+    {
+        if (string.IsNullOrWhiteSpace(sourceUrl)) return sourceUrl;
+        var trimmedKey = (apiKey ?? string.Empty).Trim();
+        if (!Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var uri))
+            return sourceUrl;
+
+        var parts = new List<(string Key, string Value)>();
+        bool replaced = false;
+        var rawQuery = uri.Query.TrimStart('?');
+        if (!string.IsNullOrEmpty(rawQuery))
+        {
+            foreach (var seg in rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = seg.IndexOf('=');
+                string k = eq >= 0 ? Uri.UnescapeDataString(seg[..eq]) : Uri.UnescapeDataString(seg);
+                string v = eq >= 0 ? Uri.UnescapeDataString(seg[(eq + 1)..]) : string.Empty;
+                if (k.Equals("key", StringComparison.OrdinalIgnoreCase) ||
+                    k.Equals("apikey", StringComparison.OrdinalIgnoreCase) ||
+                    k.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
+                    k.Equals("token", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!replaced)
+                    {
+                        if (!string.IsNullOrEmpty(trimmedKey))
+                        {
+                            parts.Add((k, trimmedKey));
+                        }
+                        replaced = true;
+                    }
+                }
+                else
+                {
+                    parts.Add((k, v));
+                }
+            }
+        }
+
+        if (!replaced && !string.IsNullOrEmpty(trimmedKey))
+        {
+            parts.Add(("key", trimmedKey));
+        }
+
+        var builder = new UriBuilder(uri)
+        {
+            Query = string.Join("&", parts.Select(p => $"{Uri.EscapeDataString(p.Key)}={Uri.EscapeDataString(p.Value)}"))
+        };
+        return builder.Uri.AbsoluteUri;
+    }
+
+    /// <summary>
+    /// 按需更新脚本卡密：在线脚本安全更新 ?key= 后带 lx-music-desktop UA 重新拉取完整脚本，本地脚本替换内联 API_KEY 常量，完成后销毁旧沙箱
+    /// </summary>
+    public async Task<(bool Ok, string Message)> UpdateScriptApiKeyAsync(LxScriptItem script, string apiKey, CancellationToken ct = default)
+    {
+        if (script == null) return (false, "无效的脚本对象");
+        var key = (apiKey ?? string.Empty).Trim();
+
+        if (!string.IsNullOrWhiteSpace(script.SourceUrl) &&
+            script.SourceUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            var updatedUrl = ApplyQueryKeyToUrl(script.SourceUrl, key);
+            var (fetchedOk, fetchedContent, fetchErr) = await FetchOnlineScriptAsync(updatedUrl, ct);
+            if (!fetchedOk || string.IsNullOrWhiteSpace(fetchedContent))
+            {
+                return (false, fetchErr ?? "重新拉取在线脚本失败");
+            }
+
+            ApplyFetchedScriptMetadata(script, fetchedContent, updatedUrl);
+            RemoveScriptRunner(script.Id);
+            script.NotifyApiKeyUiChanged();
+            return (true, string.IsNullOrEmpty(key) ? "已清除卡密并重新拉取脚本" : "卡密已更新并重新拉取最新脚本");
+        }
+
+        // 本地导入脚本：替换内联 API_KEY / apiKey / SECRET_KEY 常量
+        var inlineRegex = new global::System.Text.RegularExpressions.Regex(
+            @"((?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*)([""'])([^""']*)\2");
+        if (!inlineRegex.IsMatch(script.ScriptContent))
+        {
+            return (false, "该本地脚本未检测到内联 API_KEY/apiKey/SECRET_KEY 声明，无法自动写入卡密");
+        }
+
+        var escapedKey = key.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("'", "\\'");
+        script.ScriptContent = inlineRegex.Replace(script.ScriptContent, m => $"{m.Groups[1].Value}{m.Groups[2].Value}{escapedKey}{m.Groups[2].Value}", 1);
+        RemoveScriptRunner(script.Id);
+        script.NotifyApiKeyUiChanged();
+        return (true, string.IsNullOrEmpty(key) ? "已清空脚本内联卡密" : "已更新本地脚本卡密");
+    }
+
+    /// <summary>
+    /// 重新拉取在线脚本最新版本并热销毁旧沙箱
+    /// </summary>
+    public async Task<(bool Ok, string Message)> RefreshOnlineScriptAsync(LxScriptItem script, CancellationToken ct = default)
+    {
+        if (script == null || string.IsNullOrWhiteSpace(script.SourceUrl) || !script.SourceUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "该脚本非在线 URL 导入，无法在线更新");
+        }
+
+        var (ok, content, err) = await FetchOnlineScriptAsync(script.SourceUrl, ct);
+        if (!ok || string.IsNullOrWhiteSpace(content))
+        {
+            return (false, err ?? "在线拉取脚本失败");
+        }
+
+        ApplyFetchedScriptMetadata(script, content, script.SourceUrl);
+        RemoveScriptRunner(script.Id);
+        script.NotifyApiKeyUiChanged();
+        return (true, $"已更新《{script.Name}》至 v{script.Version}");
+    }
+
+    /// <summary>
+    /// 携带 lx-music-desktop/2.0.0 UA 拉取在线脚本并校验返回体非 HTML/JSON 错误页
+    /// </summary>
+    public async Task<(bool Ok, string? Content, string? Error)> FetchOnlineScriptAsync(string url, CancellationToken ct = default)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+
+            string currentUrl = url.Trim();
+            HttpResponseMessage? resp = null;
+            try
+            {
+                for (int hop = 0; hop <= 5; hop++)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                    req.Headers.TryAddWithoutValidation("User-Agent", "lx-music-desktop/2.0.0");
+                    resp?.Dispose();
+                    resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+                    int code = (int)resp.StatusCode;
+                    if (hop < 5 && code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null)
+                    {
+                        var nextUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(new Uri(currentUrl), resp.Headers.Location);
+                        currentUrl = nextUri.AbsoluteUri;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (resp == null) return (false, null, "网络请求无响应");
+                var text = await resp.Content.ReadAsStringAsync(cts.Token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return (false, null, $"拉取失败 (HTTP {(int)resp.StatusCode})：{TrimShortError(text)}");
+                }
+
+                var trimmed = text.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+                if (string.IsNullOrWhiteSpace(trimmed))
+                {
+                    return (false, null, "拉取结果为空");
+                }
+
+                if (trimmed.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, null, "服务器返回了 HTML 页面而非落雪脚本（可能链接错误或卡密无效）");
+                }
+
+                if (trimmed.StartsWith('{'))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(trimmed);
+                        var r = doc.RootElement;
+                        var msg = GetStr(r, "msg") ?? GetStr(r, "message") ?? GetStr(r, "error") ?? TrimShortError(trimmed);
+                        return (false, null, $"服务器拒绝返回脚本：{msg}");
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                return (true, text.TrimStart('\uFEFF'), null);
+            }
+            finally
+            {
+                resp?.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, null, $"拉取脚本异常：{ex.Message}");
+        }
+    }
+
+    private static string TrimShortError(string text)
+    {
+        var single = (text ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return single.Length > 120 ? single[..120] + "..." : single;
+    }
+
+    private static void ApplyFetchedScriptMetadata(LxScriptItem script, string content, string sourceUrl)
+    {
+        script.ScriptContent = content;
+        script.SourceUrl = sourceUrl;
+        var parsed = NeteaseApiClient.ParseLxScriptHeader(content, script.Name);
+        if (!string.IsNullOrWhiteSpace(parsed.Name)) script.Name = parsed.Name;
+        if (!string.IsNullOrWhiteSpace(parsed.Version)) script.Version = parsed.Version;
+        if (!string.IsNullOrWhiteSpace(parsed.Author)) script.Author = parsed.Author;
+        if (!string.IsNullOrWhiteSpace(parsed.Description)) script.Description = parsed.Description;
+        if (!string.IsNullOrWhiteSpace(parsed.Homepage)) script.Homepage = parsed.Homepage;
     }
 
     private async Task<JsonElement> InvokeAsync(string scriptId, JsonObject payload, CancellationToken ct)
@@ -1231,11 +1597,12 @@ public sealed class LxScriptHostService : IDisposable
                 break;
 
             default: // wy
-                var wyIdStr = song.NumericId > 0 ? song.NumericId.ToString() : song.Id;
+                var wyIdStr = song.NumericId > 0 ? song.NumericId.ToString() : (song.Id ?? string.Empty);
                 info["id"] = $"wy_{wyIdStr}";
-                info["songmid"] = song.NumericId > 0 ? JsonValue.Create(song.NumericId) : JsonValue.Create(song.Id);
+                // songmid 必须保持 String 类型，防止脚本调用 .trim() / .replace() 时因数字类型崩溃
+                info["songmid"] = wyIdStr;
                 if (song.NumericId > 0) info["songId"] = song.NumericId;
-                meta["songId"] = song.NumericId > 0 ? JsonValue.Create(song.NumericId) : JsonValue.Create(song.Id);
+                meta["songId"] = wyIdStr;
                 break;
         }
 
