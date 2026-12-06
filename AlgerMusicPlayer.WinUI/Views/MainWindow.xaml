@@ -2821,7 +2821,7 @@
                                                 <Border Width="148" Height="148" CornerRadius="8" Background="{ThemeResource ControlFillColorSecondaryBrush}">
                                                     <Image Source="{x:Bind SafeCoverImgUrl}" Stretch="UniformToFill" />
                                                 </Border>
-                                                <TextBlock Text="{x:Bind Name}" MaxLines="2" TextWrapping="Wrap" FontSize="13" />
+                                                <TextBlock Text="{x:Bind Name}" MaxLines="2" Height="36" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" FontSize="13" />
                                             </StackPanel>
                                         </Border>
                                     </DataTemplate>
@@ -5073,10 +5073,10 @@
                                             <Button Content="保存 Cookie 并同步" Click="OnSaveCookieLoginClick" Style="{StaticResource BrandPrimaryButtonStyle}" />
                                         </StackPanel>
 
-                                        <StackPanel x:Name="LoginImportPanel" Visibility="Collapsed" Spacing="10" Padding="8" MaxWidth="560" HorizontalAlignment="Left">
-                                            <TextBlock Text="支持输入网易云歌单 ID 或粘贴完整歌单分享链接直接打开" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <StackPanel x:Name="LoginImportPanel" Visibility="Collapsed" Spacing="10" Padding="8" MaxWidth="620" HorizontalAlignment="Left">
+                                            <TextBlock Text="支持网易云 / QQ 音乐 / 汽水音乐 / 酷我歌单 ID、短链或带中文的 App 分享文案，自动识别并导入本地歌单" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                                             <StackPanel Orientation="Horizontal" Spacing="10">
-                                                <TextBox x:Name="ImportPlaylistInputBox" Width="360" PlaceholderText="输入歌单 ID 或 https://music.163.com/playlist?id=..." />
+                                                <TextBox x:Name="ImportPlaylistInputBox" Width="420" PlaceholderText="粘贴网易云/QQ/汽水/酷我分享文案、短链或歌单 ID..." />
                                                 <Button Content="导入并打开歌单" Click="OnImportPlaylistClick" Style="{StaticResource BrandPrimaryButtonStyle}" />
                                             </StackPanel>
                                         </StackPanel>
@@ -7749,8 +7749,8 @@
                                                         <RowDefinition Height="Auto" />
                                                     </Grid.RowDefinitions>
 
-                                                    <!-- 1. migu (#ff6600, ri-music-2-fill) -->
-                                                    <Border x:Name="SrcCard_migu" Grid.Row="0" Grid.Column="0" Tag="migu" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <!-- 已下线的失效内置源（保留节点隐藏，仅露出实测可用的 B站音频 / 汽水直连 / 酷我 + lxMusic / custom） -->
+                                                    <Border x:Name="SrcCard_migu" Visibility="Collapsed" Grid.Row="2" Grid.Column="0" Tag="migu" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7764,7 +7764,7 @@
                                                             </Border>
                                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                                 <TextBlock Text="migu" FontSize="14" FontWeight="SemiBold" />
-                                                                <TextBlock x:Name="SrcSubText_migu" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock x:Name="SrcSubText_migu" Text="已下线" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
                                                             <Border x:Name="SrcCheckBg_migu" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_migu" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -7772,8 +7772,7 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 2. kugou (#2979ff, ri-music-fill) -->
-                                                    <Border x:Name="SrcCard_kugou" Grid.Row="0" Grid.Column="1" Tag="kugou" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <Border x:Name="SrcCard_kugou" Visibility="Collapsed" Grid.Row="2" Grid.Column="1" Tag="kugou" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7787,7 +7786,7 @@
                                                             </Border>
                                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                                 <TextBlock Text="kugou" FontSize="14" FontWeight="SemiBold" />
-                                                                <TextBlock x:Name="SrcSubText_kugou" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock x:Name="SrcSubText_kugou" Text="已下线" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
                                                             <Border x:Name="SrcCheckBg_kugou" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_kugou" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -7795,7 +7794,7 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 3. kuwo (#ff8c00, ri-music-fill) -->
+                                                    <!-- 3. kuwo (#ff8c00, 酷我免费直连) -->
                                                     <Border x:Name="SrcCard_kuwo" Grid.Row="0" Grid.Column="2" Tag="kuwo" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
@@ -7809,7 +7808,7 @@
                                                                 </Viewbox>
                                                             </Border>
                                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                                                                <TextBlock Text="kuwo" FontSize="14" FontWeight="SemiBold" />
+                                                                <TextBlock Text="酷我音频" FontSize="14" FontWeight="SemiBold" />
                                                                 <TextBlock x:Name="SrcSubText_kuwo" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
                                                             <Border x:Name="SrcCheckBg_kuwo" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
@@ -7818,8 +7817,7 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 4. pyncmd (#ec4141, ri-netease-cloud-music-fill) -->
-                                                    <Border x:Name="SrcCard_pyncmd" Grid.Row="1" Grid.Column="0" Tag="pyncmd" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <Border x:Name="SrcCard_pyncmd" Visibility="Collapsed" Grid.Row="2" Grid.Column="2" Tag="pyncmd" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7828,12 +7826,12 @@
                                                             </Grid.ColumnDefinitions>
                                                             <Border x:Name="SrcIconBg_pyncmd" Grid.Column="0" Width="32" Height="32" CornerRadius="16">
                                                                 <Viewbox Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                                    <Path x:Name="SrcIconPath_pyncmd" Data="M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2ZM12.8851 6.22368C11.1695 6.08643 9.48905 7.03978 8.78447 8.61803C7.92332 10.547 8.7899 12.8079 10.7189 13.669C12.1656 14.3149 13.8613 13.6673 14.5072 12.2206C14.9916 11.1355 14.5059 9.86382 13.4208 9.3794C12.607 9.01609 11.6532 9.38037 11.2899 10.1942C11.0649 10.6982 11.2905 11.2889 11.7945 11.5139C12.2985 11.7389 12.8892 11.5133 13.1142 11.0093C13.3071 11.0954 13.4384 11.2897 13.3523 11.4826C12.9217 12.4471 11.7912 12.8788 10.8268 12.4482C9.54077 11.8741 8.96305 10.3669 9.53715 9.08088C10.0255 7.98699 11.2018 7.31965 12.4027 7.41572C14.5964 7.59122 16.2325 9.51171 16.057 11.7054C15.8475 14.3243 13.5542 16.2775 10.9353 16.068C7.81242 15.8182 5.48315 13.0842 5.73298 9.96133C5.87574 8.17684 6.84546 6.6251 8.25042 5.75821L7.20079 4.05703C5.29518 5.23302 3.97985 7.33781 3.78621 9.7583C3.44943 13.9681 6.58939 17.6537 10.7992 17.9905C14.4879 18.2856 17.718 15.5345 18.0131 11.8458C18.2683 8.65501 15.8886 5.86158 12.8851 6.22368Z" />
+                                                                    <Path x:Name="SrcIconPath_pyncmd" Data="M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2Z" />
                                                                 </Viewbox>
                                                             </Border>
                                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                                 <TextBlock Text="pyncmd" FontSize="14" FontWeight="SemiBold" />
-                                                                <TextBlock x:Name="SrcSubText_pyncmd" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock x:Name="SrcSubText_pyncmd" Text="已下线" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
                                                             <Border x:Name="SrcCheckBg_pyncmd" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_pyncmd" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -7841,8 +7839,7 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 5. gdmusic (#4285f4, ri-google-fill) -->
-                                                    <Border x:Name="SrcCard_gdmusic" Grid.Row="1" Grid.Column="1" Tag="gdmusic" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <Border x:Name="SrcCard_gdmusic" Visibility="Collapsed" Grid.Row="2" Grid.Column="2" Tag="gdmusic" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7856,7 +7853,7 @@
                                                             </Border>
                                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                                 <TextBlock Text="gdmusic" FontSize="14" FontWeight="SemiBold" />
-                                                                <TextBlock x:Name="SrcSubText_gdmusic" Text="待测速" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock x:Name="SrcSubText_gdmusic" Text="已下线" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
                                                             <Border x:Name="SrcCheckBg_gdmusic" Grid.Column="2" Width="16" Height="16" CornerRadius="8" BorderThickness="1" VerticalAlignment="Center">
                                                                 <FontIcon x:Name="SrcCheckIcon_gdmusic" Glyph="&#xE73E;" FontSize="9" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -7864,8 +7861,8 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 6. lxMusic (#22c55e, ri-leaf-fill) -->
-                                                    <Border x:Name="SrcCard_lxMusic" Grid.Row="1" Grid.Column="2" Tag="lxMusic" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <!-- 4. lxMusic (#22c55e, 落雪自定义音源) -->
+                                                    <Border x:Name="SrcCard_lxMusic" Grid.Row="1" Grid.Column="0" Tag="lxMusic" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7887,8 +7884,8 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 7. custom (#8b5cf6, ri-plug-fill) -->
-                                                    <Border x:Name="SrcCard_custom" Grid.Row="2" Grid.Column="0" Tag="custom" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <!-- 5. custom (#8b5cf6, 自定义解灰 API) -->
+                                                    <Border x:Name="SrcCard_custom" Grid.Row="1" Grid.Column="1" Tag="custom" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7910,8 +7907,8 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 8. bilibili (#fb7299, B 站 DASH 核心兜底源) -->
-                                                    <Border x:Name="SrcCard_bilibili" Grid.Row="2" Grid.Column="1" Tag="bilibili" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <!-- 1. bilibili (#fb7299, B 站 DASH 核心兜底源) -->
+                                                    <Border x:Name="SrcCard_bilibili" Grid.Row="0" Grid.Column="0" Tag="bilibili" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7933,8 +7930,8 @@
                                                         </Grid>
                                                     </Border>
 
-                                                    <!-- 9. qishui (#06b6d4, 汽水音乐直连) -->
-                                                    <Border x:Name="SrcCard_qishui" Grid.Row="2" Grid.Column="2" Tag="qishui" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
+                                                    <!-- 2. qishui (#06b6d4, 汽水音乐直连) -->
+                                                    <Border x:Name="SrcCard_qishui" Grid.Row="0" Grid.Column="1" Tag="qishui" CornerRadius="12" Padding="10" BorderThickness="1" Tapped="OnMusicSourceCardTapped">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="32" />
@@ -7965,98 +7962,160 @@
                                                         <TextBlock Text="已导入的音源脚本" FontSize="12" FontWeight="Medium" />
                                                         <TextBlock Text="优先调用首选脚本，失败或无无损时自动轮询其余已勾选脚本" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                     </StackPanel>
-                                                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="6">
-                                                        <Button x:Name="LxScriptsTestLatencyBtn" Click="OnTestThirdPartyLatencyClick" Padding="9,5" FontSize="11" ToolTipService.ToolTip="测试所有已导入脚本的真实直链连通性与响应延迟">
+                                                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="5">
+                                                        <Button x:Name="LxScriptsTestLatencyBtn" Click="OnTestThirdPartyLatencyClick" Padding="8,5" FontSize="11" ToolTipService.ToolTip="对全部已导入脚本执行全平台双曲并发探活与测速">
                                                             <StackPanel Orientation="Horizontal" Spacing="4">
                                                                 <FontIcon Glyph="&#xE945;" FontSize="11" />
-                                                                <TextBlock x:Name="LxScriptsTestLatencyText" Text="全部测速" />
+                                                                <TextBlock x:Name="LxScriptsTestLatencyText" Text="测速" />
                                                             </StackPanel>
                                                         </Button>
-                                                        <Button Content="按延迟排序" Click="OnSortLxScriptsByLatencyClick" Padding="9,5" FontSize="11" ToolTipService.ToolTip="按实测响应延迟从低到高排序" />
-                                                        <Button Content="选用最快" Click="OnPickFastestLxScriptClick" Padding="9,5" FontSize="11" ToolTipService.ToolTip="自动将当前最快的可用脚本设为首选" />
-                                                        <Button Click="OnImportLocalLxScriptClick" Style="{StaticResource BrandPrimaryButtonStyle}" Padding="10,5" FontSize="11">
-                                                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                                        <Button x:Name="LxScriptsUpdateAllBtn" Click="OnUpdateAllLxScriptsClick" Padding="8,5" FontSize="11" ToolTipService.ToolTip="一键检查并更新所有带在线更新链接的落雪脚本（自动保留卡密）">
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                                <FontIcon Glyph="&#xE72C;" FontSize="11" />
+                                                                <TextBlock x:Name="LxScriptsUpdateAllText" Text="全部更新" />
+                                                            </StackPanel>
+                                                        </Button>
+                                                        <Button Content="延迟排序" Click="OnSortLxScriptsByLatencyClick" Padding="8,5" FontSize="11" ToolTipService.ToolTip="按实测响应延迟从低到高排序" />
+                                                        <Button Content="选最快" Click="OnPickFastestLxScriptClick" Padding="8,5" FontSize="11" ToolTipService.ToolTip="自动将当前最快的可用脚本设为首选" />
+                                                        <Button Click="OnImportLocalLxScriptClick" Style="{StaticResource BrandPrimaryButtonStyle}" Padding="9,5" FontSize="11">
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
                                                                 <FontIcon Glyph="&#xE8E5;" FontSize="11" />
-                                                                <TextBlock Text="本地导入" />
+                                                                <TextBlock Text="导入" />
                                                             </StackPanel>
                                                         </Button>
                                                     </StackPanel>
                                                 </Grid>
-                                                <ListView x:Name="LxScriptsListView" MaxHeight="190" SelectionMode="None">
+                                                <ListView x:Name="LxScriptsListView" MaxHeight="200" SelectionMode="None">
                                                     <ListView.ItemTemplate>
                                                         <DataTemplate x:DataType="models:LxScriptItem">
-                                                            <Grid Padding="4,6" ColumnSpacing="6" Opacity="{x:Bind RowOpacity, Mode=OneWay}">
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                    <ColumnDefinition Width="*" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <CheckBox
-                                                                    Grid.Column="0"
-                                                                    MinWidth="0"
-                                                                    Padding="0"
-                                                                    VerticalAlignment="Center"
-                                                                    IsChecked="{x:Bind Enabled, Mode=TwoWay}"
-                                                                    Tag="{x:Bind}"
-                                                                    Click="OnLxScriptEnabledClick"
-                                                                    ToolTipService.ToolTip="参与多脚本自动轮询" />
-                                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                                                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                                                        <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="140" />
-                                                                        <Border
-                                                                            Background="{StaticResource BrandAccentSubtleBrush}"
-                                                                            CornerRadius="4"
-                                                                            Padding="6,1"
-                                                                            VerticalAlignment="Center"
-                                                                            Visibility="{x:Bind PrimaryBadgeVisibility, Mode=OneWay}">
-                                                                            <TextBlock Text="首选" FontSize="10" Foreground="{StaticResource BrandAccentBrush}" FontWeight="SemiBold" />
-                                                                        </Border>
-                                                                        <Border
-                                                                            Background="{x:Bind LatencyBadgeBackground, Mode=OneWay}"
-                                                                            CornerRadius="4"
-                                                                            Padding="6,1"
-                                                                            VerticalAlignment="Center"
-                                                                            Visibility="{x:Bind LatencyBadgeVisibility, Mode=OneWay}"
-                                                                            ToolTipService.ToolTip="{x:Bind LatencyTooltipText, Mode=OneWay}">
-                                                                            <TextBlock Text="{x:Bind LatencyBadgeText, Mode=OneWay}" FontSize="10" Foreground="{x:Bind LatencyBadgeForeground, Mode=OneWay}" FontWeight="SemiBold" />
-                                                                        </Border>
+                                                            <StackPanel Padding="4,6" Spacing="5" Opacity="{x:Bind RowOpacity, Mode=OneWay}">
+                                                                <Grid ColumnSpacing="5">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <CheckBox
+                                                                        Grid.Column="0"
+                                                                        MinWidth="0"
+                                                                        Padding="0"
+                                                                        VerticalAlignment="Center"
+                                                                        IsChecked="{x:Bind Enabled, Mode=TwoWay}"
+                                                                        Tag="{x:Bind}"
+                                                                        Click="OnLxScriptEnabledClick"
+                                                                        ToolTipService.ToolTip="参与多脚本自动轮询" />
+                                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                                            <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="130" />
+                                                                            <Border
+                                                                                Background="{StaticResource BrandAccentSubtleBrush}"
+                                                                                CornerRadius="4"
+                                                                                Padding="5,1"
+                                                                                VerticalAlignment="Center"
+                                                                                Visibility="{x:Bind PrimaryBadgeVisibility, Mode=OneWay}">
+                                                                                <TextBlock Text="首选" FontSize="10" Foreground="{StaticResource BrandAccentBrush}" FontWeight="SemiBold" />
+                                                                            </Border>
+                                                                            <Border
+                                                                                Background="{x:Bind LatencyBadgeBackground, Mode=OneWay}"
+                                                                                CornerRadius="4"
+                                                                                Padding="5,1"
+                                                                                VerticalAlignment="Center"
+                                                                                Visibility="{x:Bind LatencyBadgeVisibility, Mode=OneWay}"
+                                                                                ToolTipService.ToolTip="{x:Bind LatencyTooltipText, Mode=OneWay}">
+                                                                                <TextBlock Text="{x:Bind LatencyBadgeText, Mode=OneWay}" FontSize="10" Foreground="{x:Bind LatencyBadgeForeground, Mode=OneWay}" FontWeight="SemiBold" />
+                                                                            </Border>
+                                                                        </StackPanel>
+                                                                        <TextBlock Text="{x:Bind DisplayMeta, Mode=OneWay}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                                     </StackPanel>
-                                                                    <TextBlock Text="{x:Bind DisplayMeta, Mode=OneWay}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                                </StackPanel>
-                                                                <Button
-                                                                    Grid.Column="2"
-                                                                    Content="{x:Bind ApiKeyButtonText, Mode=OneWay}"
-                                                                    Tag="{x:Bind}"
-                                                                    Click="OnConfigureLxScriptApiKeyClick"
-                                                                    Visibility="{x:Bind ApiKeyButtonVisibility, Mode=OneWay}"
-                                                                    Padding="8,3"
-                                                                    FontSize="11"
-                                                                    VerticalAlignment="Center"
-                                                                    ToolTipService.ToolTip="配置或修改该脚本所需卡密 / API Key" />
-                                                                <Button
-                                                                    Grid.Column="3"
-                                                                    Content="更新"
-                                                                    Tag="{x:Bind}"
-                                                                    Click="OnRefreshOnlineLxScriptClick"
-                                                                    Visibility="{x:Bind RefreshOnlineButtonVisibility, Mode=OneWay}"
-                                                                    Padding="8,3"
-                                                                    FontSize="11"
-                                                                    VerticalAlignment="Center"
-                                                                    ToolTipService.ToolTip="从原 URL 重新拉取最新脚本" />
-                                                                <Button
-                                                                    Grid.Column="4"
-                                                                    Content="设为首选"
-                                                                    Tag="{x:Bind}"
-                                                                    Click="OnSetPrimaryLxScriptClick"
-                                                                    Visibility="{x:Bind SetPrimaryButtonVisibility, Mode=OneWay}"
-                                                                    Padding="8,3"
-                                                                    FontSize="11"
-                                                                    VerticalAlignment="Center" />
-                                                                <Button Grid.Column="5" Content="删除" Tag="{x:Bind}" Click="OnRemoveLxScriptClick" Style="{StaticResource DangerOutlineButtonStyle}" Padding="8,3" FontSize="11" VerticalAlignment="Center" />
-                                                            </Grid>
+                                                                    <Button
+                                                                        Grid.Column="2"
+                                                                        Content="{x:Bind ApiKeyButtonText, Mode=OneWay}"
+                                                                        Tag="{x:Bind}"
+                                                                        Click="OnConfigureLxScriptApiKeyClick"
+                                                                        Visibility="{x:Bind ApiKeyButtonVisibility, Mode=OneWay}"
+                                                                        Padding="7,3"
+                                                                        FontSize="11"
+                                                                        VerticalAlignment="Center"
+                                                                        ToolTipService.ToolTip="配置或修改该脚本所需卡密 / API Key" />
+                                                                    <Button
+                                                                        Grid.Column="3"
+                                                                        Content="更新"
+                                                                        Tag="{x:Bind}"
+                                                                        Click="OnLxScriptUpdateClick"
+                                                                        Padding="7,3"
+                                                                        FontSize="11"
+                                                                        VerticalAlignment="Center"
+                                                                        ToolTipService.ToolTip="{x:Bind UpdateButtonTooltip, Mode=OneWay}" />
+                                                                    <Button
+                                                                        Grid.Column="4"
+                                                                        Content="⋯"
+                                                                        Tag="{x:Bind}"
+                                                                        Click="OnLxScriptUpdateMenuClick"
+                                                                        Padding="6,3"
+                                                                        FontSize="11"
+                                                                        VerticalAlignment="Center"
+                                                                        ToolTipService.ToolTip="更多更新方式（修改更新链接 / 文件覆盖 / 粘贴新版覆盖）" />
+                                                                    <Button
+                                                                        Grid.Column="5"
+                                                                        Content="首选"
+                                                                        Tag="{x:Bind}"
+                                                                        Click="OnSetPrimaryLxScriptClick"
+                                                                        Visibility="{x:Bind SetPrimaryButtonVisibility, Mode=OneWay}"
+                                                                        Padding="7,3"
+                                                                        FontSize="11"
+                                                                        VerticalAlignment="Center" />
+                                                                    <Button Grid.Column="6" Content="删除" Tag="{x:Bind}" Click="OnRemoveLxScriptClick" Style="{StaticResource DangerOutlineButtonStyle}" Padding="7,3" FontSize="11" VerticalAlignment="Center" />
+                                                                </Grid>
+                                                                <!-- 脚本主动推送 updateAlert 蓝色更新提示卡 -->
+                                                                <Border
+                                                                    Visibility="{x:Bind UpdateAlertVisibility, Mode=OneWay}"
+                                                                    Background="#1F3B82F6"
+                                                                    BorderBrush="#553B82F6"
+                                                                    BorderThickness="1"
+                                                                    CornerRadius="8"
+                                                                    Padding="10,6">
+                                                                    <Grid ColumnSpacing="8">
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="*" />
+                                                                            <ColumnDefinition Width="Auto" />
+                                                                            <ColumnDefinition Width="Auto" />
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <TextBlock
+                                                                            Grid.Column="0"
+                                                                            Text="{x:Bind UpdateAlertSummary, Mode=OneWay}"
+                                                                            FontSize="11"
+                                                                            Foreground="#93C5FD"
+                                                                            TextWrapping="Wrap"
+                                                                            MaxLines="2"
+                                                                            TextTrimming="CharacterEllipsis"
+                                                                            VerticalAlignment="Center" />
+                                                                        <Button
+                                                                            Grid.Column="1"
+                                                                            Content="立即更新"
+                                                                            Tag="{x:Bind}"
+                                                                            Click="OnLxScriptUpdateClick"
+                                                                            Style="{StaticResource BrandPrimaryButtonStyle}"
+                                                                            Padding="8,3"
+                                                                            FontSize="11"
+                                                                            VerticalAlignment="Center" />
+                                                                        <Button
+                                                                            Grid.Column="2"
+                                                                            Content="×"
+                                                                            Tag="{x:Bind}"
+                                                                            Click="OnDismissLxUpdateAlertClick"
+                                                                            Background="Transparent"
+                                                                            BorderThickness="0"
+                                                                            Padding="6,2"
+                                                                            FontSize="12"
+                                                                            VerticalAlignment="Center"
+                                                                            ToolTipService.ToolTip="关闭此更新提示" />
+                                                                    </Grid>
+                                                                </Border>
+                                                            </StackPanel>
                                                         </DataTemplate>
                                                     </ListView.ItemTemplate>
                                                 </ListView>

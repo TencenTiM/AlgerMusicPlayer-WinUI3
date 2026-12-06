@@ -3223,38 +3223,78 @@ public partial class MainViewModel : ObservableObject
     public async Task ImportPlaylistByIdOrUrlAsync(string rawInput)
     {
         if (string.IsNullOrWhiteSpace(rawInput)) return;
-        long playlistId = 0;
 
-        // 支持直接输入数字 ID 或粘贴网易云歌单链接（含 id=xxxx）
-        var match = global::System.Text.RegularExpressions.Regex.Match(rawInput, @"id=(\d+)");
-        if (match.Success)
+        IsLoading = true;
+        try
         {
-            long.TryParse(match.Groups[1].Value, out playlistId);
-        }
-        else
-        {
-            long.TryParse(rawInput.Trim(), out playlistId);
-        }
+            StatusToast = "正在解析歌单链接并获取曲目...";
+            var parsed = await PlaylistLinkParser.ResolveAsync(rawInput);
+            if (parsed == null)
+            {
+                StatusToast = "未识别到有效的歌单链接或 ID（支持网易云 / QQ音乐 / 汽水音乐 / 酷我分享文案与短链）";
+                return;
+            }
 
-        if (playlistId <= 0)
-        {
-            StatusToast = "请输入有效的网易云歌单 ID 或包含 id= 的链接";
-            return;
-        }
+            PlaylistItem? detail = parsed.Platform switch
+            {
+                "netease" when long.TryParse(parsed.PlaylistId, out var neId) =>
+                    await Api.GetPlaylistDetailAsync(neId),
+                "qq" => await QqMusic.GetPlaylistDetailAsync(parsed.PlaylistId),
+                "qishui" => await ThirdParty.GetPlaylistDetailAsync(new PlaylistItem
+                {
+                    Source = "qishui",
+                    ThirdPartyId = parsed.PlaylistId,
+                    Name = "汽水歌单"
+                }),
+                "kuwo" => await ThirdParty.GetPlaylistDetailAsync(new PlaylistItem
+                {
+                    Source = "kuwo",
+                    ThirdPartyId = parsed.PlaylistId,
+                    Name = "酷我歌单"
+                }),
+                _ => null
+            };
 
-        var detail = await Api.GetPlaylistDetailAsync(playlistId);
-        if (detail != null)
-        {
-            if (UserCreatedPlaylists.All(p => p.Id != detail.Id))
+            if (detail == null || (detail.Tracks.Count == 0 && string.IsNullOrWhiteSpace(detail.Name)))
+            {
+                StatusToast = $"未能获取到该歌单内容（{parsed.Platform} / {parsed.PlaylistId}），可能歌单为私密或已失效";
+                return;
+            }
+
+            // 同步保存一份到本地混合歌单列表以便持久化留存，并直接打开详情页
+            var localCopy = await Config.CreateCustomPlaylistAsync(detail.Name);
+            if (localCopy != null)
+            {
+                if (ImageUriHelper.HasRealImageUrl(detail.CoverImgUrl))
+                {
+                    localCopy.CoverImgUrl = detail.CoverImgUrl;
+                }
+                if (!string.IsNullOrWhiteSpace(detail.Description))
+                {
+                    localCopy.Description = detail.Description;
+                }
+                if (detail.Tracks.Count > 0)
+                {
+                    await Config.AddSongsToCustomPlaylistAsync(localCopy.ThirdPartyId, detail.Tracks);
+                }
+                SyncLocalCustomPlaylists();
+            }
+
+            if (parsed.Platform == "netease" && UserCreatedPlaylists.All(p => p.Id != detail.Id))
             {
                 UserCreatedPlaylists.Insert(0, detail);
             }
+
             await OpenPlaylistDetailAsync(detail);
-            StatusToast = $"成功导入并打开歌单《{detail.Name}》";
+            StatusToast = $"成功导入歌单《{detail.Name}》（共 {detail.Tracks.Count} 首）";
         }
-        else
+        catch (Exception ex)
         {
-            StatusToast = $"未能找到 ID 为 {playlistId} 的歌单";
+            StatusToast = $"导入歌单失败：{ex.Message}";
+        }
+        finally
+        {
+            IsLoading = false;
         }
     }
 

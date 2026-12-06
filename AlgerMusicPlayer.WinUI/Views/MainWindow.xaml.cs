@@ -268,6 +268,19 @@ public sealed partial class MainWindow : Window
 
         // 系统设置落雪音源脚本集合
         LxScriptsListView.ItemsSource = ViewModel.LxScriptsList;
+        var lxHostForAlert = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        lxHostForAlert.UpdateAlertReceived += OnLxScriptUpdateAlertReceived;
+    }
+
+    private void OnLxScriptUpdateAlertReceived(string scriptId, Services.Unblock.LxScriptHostService.LxScriptUpdateAlert alert)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            var item = ViewModel.LxScriptsList.FirstOrDefault(x => string.Equals(x.Id, scriptId, StringComparison.OrdinalIgnoreCase));
+            if (item == null) return;
+            item.UpdateAlertLog = alert.Log;
+            item.UpdateAlertUrl = alert.UpdateUrl;
+        });
     }
 
     private void LoadInitialSettingsToUi()
@@ -730,11 +743,35 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private string _activeCoverRawUrl = string.Empty;
+
     private void UpdateCoverImages(string url)
     {
+        _activeCoverRawUrl = url ?? string.Empty;
         SetImageUrlSafe(BottomCoverImg, url);
         SetImageUrlSafe(ImmersiveCoverImg, url);
         _ = ExtractAndApplyCoverThemeAsync(url);
+
+        if (!string.IsNullOrWhiteSpace(url) && url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            var capturedUrl = url;
+            _ = Task.Run(async () =>
+            {
+                var trimSvc = App.Services.GetRequiredService<Services.System.CoverImageTrimService>();
+                var trimmedPath = await trimSvc.GetTrimmedCoverOrOriginalAsync(capturedUrl);
+                if (!string.IsNullOrWhiteSpace(trimmedPath) &&
+                    !string.Equals(trimmedPath, capturedUrl, StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(trimmedPath))
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (!string.Equals(_activeCoverRawUrl, capturedUrl, StringComparison.OrdinalIgnoreCase)) return;
+                        SetImageUrlSafe(BottomCoverImg, trimmedPath);
+                        SetImageUrlSafe(ImmersiveCoverImg, trimmedPath);
+                    });
+                }
+            });
+        }
     }
 
     private void ScrollToActiveLyricLine(bool force = false)
@@ -3507,16 +3544,9 @@ public sealed partial class MainWindow : Window
 
     private void SyncThirdPartyViewModeUi()
     {
-        bool isBiliCatalog = string.Equals(ViewModel.ThirdPartySource, "bili", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(ViewModel.ThirdPartySource, "bilibili", StringComparison.OrdinalIgnoreCase);
-        if (isBiliCatalog)
-        {
-            // B 站音乐曲库无歌单网格，隐藏「推荐歌单」并强制切为曲目模式（对齐交接文档 4.2）
-            _thirdPartyViewMode = "songs";
-        }
         if (ThirdPartyModePlaylistsBtn != null)
         {
-            ThirdPartyModePlaylistsBtn.Visibility = isBiliCatalog ? Visibility.Collapsed : Visibility.Visible;
+            ThirdPartyModePlaylistsBtn.Visibility = Visibility.Visible;
         }
 
         bool isPlaylists = _thirdPartyViewMode == "playlists";
@@ -3698,6 +3728,7 @@ public sealed partial class MainWindow : Window
         SyncMusicSourceCardsUi();
         SwitchMusicSourceModalTab(ViewModel.CurrentSection == "BuiltInSources" ? "sources" : "lxMusic");
         MusicSourcesModalOverlay.Visibility = Visibility.Visible;
+        UpdateDynamicEnginePowerState();
         PlayEntranceAnimation(MusicSourcesModalOverlay, 0, 14, 220);
     }
 
@@ -3787,11 +3818,7 @@ public sealed partial class MainWindow : Window
         ("builtin_all", "⚡ 自带多源并发"),
         ("bilibili", "B站音频"),
         ("qishui", "汽水直连"),
-        ("kuwo", "酷我自带源"),
-        ("kugou", "酷狗自带源"),
-        ("migu", "咪咕自带源"),
-        ("pyncmd", "PyNCMD (网易)"),
-        ("gdmusic", "GD 音乐台")
+        ("kuwo", "酷我音频")
     };
 
     private List<string> GetAllowedCatalogKeysForCurrentHub()
@@ -3945,7 +3972,6 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        bool isBili = string.Equals(currentCatalog, "bili", StringComparison.OrdinalIgnoreCase);
         bool sameCatalog = string.Equals(ViewModel.ThirdPartySource, currentCatalog, StringComparison.OrdinalIgnoreCase);
         if (!sameCatalog || forceReload)
         {
@@ -3953,7 +3979,8 @@ public sealed partial class MainWindow : Window
             var defBoard = Services.Api.ThirdPartyMusicService.GetBoards(currentCatalog).FirstOrDefault().Key ?? "hot";
             ViewModel.ResetThirdPartyZoneState(currentCatalog, defCat, defBoard);
             ThirdPartySearchBox.Text = string.Empty;
-            _thirdPartyViewMode = isBili ? "songs" : "playlists";
+            // 对齐交接文档 4.4：第三方专区（含 B 站精选歌单）默认进入「推荐歌单」视图
+            _thirdPartyViewMode = "playlists";
         }
 
         SyncThirdPartyViewModeUi();
@@ -4241,6 +4268,12 @@ public sealed partial class MainWindow : Window
         var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
         foreach (var script in ViewModel.LxScriptsList)
         {
+            var alert = host.GetUpdateAlert(script.Id);
+            if (alert != null)
+            {
+                script.UpdateAlertLog = alert.Log;
+                script.UpdateAlertUrl = alert.UpdateUrl;
+            }
             if (script.IsTestingLatency) continue;
             var (_, diagMs, diagErr) = host.GetScriptDiagnostics(script.Id);
             if (diagMs.HasValue)
@@ -6945,11 +6978,7 @@ public sealed partial class MainWindow : Window
         {
             ("bilibili", "B站音频 (DASH)"),
             ("qishui", "汽水直连"),
-            ("kuwo", "酷我自带源"),
-            ("kugou", "酷狗自带源"),
-            ("migu", "咪咕自带源"),
-            ("pyncmd", "PyNCMD (网易)"),
-            ("gdmusic", "GD 音乐台")
+            ("kuwo", "酷我音频")
         };
         if ((song?.NumericId ?? 0) > 0)
         {
@@ -8011,6 +8040,7 @@ public sealed partial class MainWindow : Window
         if (QueueDrawerOverlay.Visibility != Visibility.Visible) return;
         await PlayExitAnimationAsync(QueueDrawerHostGrid, 24, 14, 170);
         QueueDrawerOverlay.Visibility = Visibility.Collapsed;
+        UpdateDynamicEnginePowerState();
         ScheduleAdaptiveWallpaperTextPass();
     }
 
@@ -8044,6 +8074,7 @@ public sealed partial class MainWindow : Window
             SyncQueueDrawerIslandHeight();
             SyncQueueDrawerThemeByOwnBackground();
             QueueDrawerOverlay.Visibility = Visibility.Visible;
+            UpdateDynamicEnginePowerState();
             // 在真实可视高度下重建虚拟化容器测量，解决折叠态批量加歌导致 ScrollableHeight 冻结
             QueueListView.ItemsSource = null;
             QueueListView.ItemsSource = ViewModel.Player.Queue;
@@ -9651,40 +9682,345 @@ public sealed partial class MainWindow : Window
         await AutoTestSingleLxScriptAsync(script);
     }
 
-    private async void OnRefreshOnlineLxScriptClick(object sender, RoutedEventArgs e)
+    private void SyncSingleScriptToConfig(LxScriptItem script)
     {
-        if (sender is not Button btn || btn.Tag is not LxScriptItem script) return;
-        btn.IsEnabled = false;
-        try
+        var cfgItem = ViewModel.Config.Settings.LxMusicScripts.FirstOrDefault(x => x.Id == script.Id);
+        if (cfgItem != null && !ReferenceEquals(cfgItem, script))
         {
-            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
-            var (ok, msg) = await host.RefreshOnlineScriptAsync(script);
-            if (!ok)
-            {
-                ViewModel.StatusToast = $"更新失败：{msg}";
-                return;
-            }
+            cfgItem.ScriptContent = script.ScriptContent;
+            cfgItem.SourceUrl = script.SourceUrl;
+            cfgItem.UpdateUrl = script.UpdateUrl;
+            cfgItem.Version = script.Version;
+            cfgItem.Name = script.Name;
+            cfgItem.Author = script.Author;
+            cfgItem.Description = script.Description;
+            cfgItem.Homepage = script.Homepage;
+            cfgItem.Enabled = script.Enabled;
+        }
+    }
 
-            var cfgItem = ViewModel.Config.Settings.LxMusicScripts.FirstOrDefault(x => x.Id == script.Id);
-            if (cfgItem != null && !ReferenceEquals(cfgItem, script))
+    private async Task ShowWebpageFallbackDialogAsync(LxScriptItem script, string fallbackWebUrl, string message)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = $"需在浏览器下载 · {script.Name}",
+            Content = new StackPanel
             {
-                cfgItem.ScriptContent = script.ScriptContent;
-                cfgItem.Version = script.Version;
-                cfgItem.Name = script.Name;
-                cfgItem.Author = script.Author;
-                cfgItem.Description = script.Description;
-                cfgItem.Homepage = script.Homepage;
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, FontSize = 13 },
+                    new TextBlock
+                    {
+                        Text = fallbackWebUrl,
+                        FontSize = 11,
+                        IsTextSelectionEnabled = true,
+                        TextWrapping = TextWrapping.Wrap,
+                        Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
+                    }
+                }
+            },
+            PrimaryButtonText = "前往浏览器下载",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = this.Content.XamlRoot
+        };
+
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Primary)
+        {
+            try
+            {
+                global::System.Diagnostics.Process.Start(new global::System.Diagnostics.ProcessStartInfo(fallbackWebUrl)
+                {
+                    UseShellExecute = true
+                });
             }
+            catch (Exception ex)
+            {
+                ViewModel.StatusToast = $"无法打开浏览器：{ex.Message}";
+            }
+        }
+    }
+
+    private async Task<Services.Unblock.LxScriptHostService.LxUpdateOutcome> RunSingleLxScriptOnlineUpdateAsync(
+        LxScriptItem script, string? overrideUrl = null, bool showWebDialog = true)
+    {
+        var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        var outcome = await host.RefreshOnlineScriptWithDetailsAsync(script, overrideUrl);
+
+        if (outcome.IsWebpageFallback && !string.IsNullOrWhiteSpace(outcome.FallbackWebUrl))
+        {
+            if (showWebDialog)
+            {
+                await ShowWebpageFallbackDialogAsync(script, outcome.FallbackWebUrl!, outcome.Message);
+            }
+            return outcome;
+        }
+
+        if (outcome.Ok)
+        {
+            SyncSingleScriptToConfig(script);
             await ViewModel.Config.SaveSettingsAsync();
             SyncMusicSourceCardsUi();
             RefreshSourceHubIfVisible();
-            ViewModel.StatusToast = $"{msg}，正在自动测速...";
-            _ = AutoTestSingleLxScriptAsync(script);
+            if (outcome.Updated)
+            {
+                _ = AutoTestSingleLxScriptAsync(script);
+            }
+        }
+
+        return outcome;
+    }
+
+    private async void OnLxScriptUpdateClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not LxScriptItem script) return;
+
+        // 无有效在线更新链接的本地脚本，直接弹出「文件覆盖 / 绑定链接 / 粘贴覆盖」菜单
+        if (!script.HasEffectiveUpdateUrl)
+        {
+            ShowLxScriptUpdateOptionsFlyout(btn, script);
+            return;
+        }
+
+        btn.IsEnabled = false;
+        try
+        {
+            ViewModel.StatusToast = $"正在检查更新「{script.Name}」...";
+            var outcome = await RunSingleLxScriptOnlineUpdateAsync(script, null, showWebDialog: true);
+            if (!outcome.IsWebpageFallback)
+            {
+                ViewModel.StatusToast = outcome.Message;
+            }
         }
         finally
         {
             btn.IsEnabled = true;
         }
+    }
+
+    private void OnLxScriptUpdateMenuClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not LxScriptItem script) return;
+        ShowLxScriptUpdateOptionsFlyout(btn, script);
+    }
+
+    private void ShowLxScriptUpdateOptionsFlyout(FrameworkElement anchor, LxScriptItem script)
+    {
+        var flyout = new MenuFlyout();
+
+        var bindUrlItem = new MenuFlyoutItem
+        {
+            Text = script.HasEffectiveUpdateUrl ? "修改在线更新链接..." : "绑定在线更新链接..."
+        };
+        bindUrlItem.Click += async (_, _) => await ShowBindLxUpdateUrlDialogAsync(script);
+        flyout.Items.Add(bindUrlItem);
+
+        var fileReplaceItem = new MenuFlyoutItem { Text = "从新 .js 文件原地覆盖..." };
+        fileReplaceItem.Click += async (_, _) => await ReplaceLxScriptFromFileAsync(script);
+        flyout.Items.Add(fileReplaceItem);
+
+        var pasteReplaceItem = new MenuFlyoutItem { Text = "粘贴新版脚本内容覆盖..." };
+        pasteReplaceItem.Click += async (_, _) => await ShowPasteLxScriptReplaceDialogAsync(script);
+        flyout.Items.Add(pasteReplaceItem);
+
+        flyout.ShowAt(anchor);
+    }
+
+    private async Task ShowBindLxUpdateUrlDialogAsync(LxScriptItem script)
+    {
+        var currentUrl = Services.Unblock.LxScriptHostService.ApplyQueryKeyToUrl(
+            LxScriptItem.ResolveEffectiveUpdateUrl(script) ?? string.Empty,
+            LxScriptItem.ExtractQueryApiKey(script.SourceUrl) ?? string.Empty);
+
+        var urlBox = new TextBox
+        {
+            Text = currentUrl,
+            PlaceholderText = "https://example.com/script.js",
+            MinWidth = 380
+        };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "输入该脚本的在线直链地址，保存后将立即检查并原地更新（原卡密与首选状态自动保留）。",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
+        });
+        panel.Children.Add(urlBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = $"绑定更新链接 · {script.Name}",
+            Content = panel,
+            PrimaryButtonText = "保存并更新",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = this.Content.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var inputUrl = urlBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(inputUrl) || !inputUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            ViewModel.StatusToast = "请输入有效的 http/https 更新链接";
+            return;
+        }
+
+        ViewModel.StatusToast = $"正在从绑定链接拉取「{script.Name}」...";
+        var outcome = await RunSingleLxScriptOnlineUpdateAsync(script, inputUrl, showWebDialog: true);
+        if (!outcome.IsWebpageFallback)
+        {
+            ViewModel.StatusToast = outcome.Message;
+        }
+    }
+
+    private async Task ReplaceLxScriptFromFileAsync(LxScriptItem script)
+    {
+        try
+        {
+            string? selectedPath = await Helpers.Win32Interop.PickOpenFileAsync(
+                GetDialogOwnerHwnd(),
+                $"选择新版脚本覆盖「{script.Name}」",
+                "洛雪音源脚本 (*.js;*.lxjs;*.txt)|*.js;*.lxjs;*.txt|所有文件 (*.*)|*.*");
+            if (string.IsNullOrWhiteSpace(selectedPath)) return;
+
+            var content = ReadScriptFileWithAutoEncoding(selectedPath);
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                ViewModel.StatusToast = "覆盖失败：所选文件内容为空";
+                return;
+            }
+
+            var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+            var outcome = host.ReplaceScriptContentInPlace(script, content, null, saveBoundSourceUrl: false);
+            if (!outcome.Ok)
+            {
+                ViewModel.StatusToast = $"覆盖失败：{outcome.Message}";
+                return;
+            }
+
+            SyncSingleScriptToConfig(script);
+            await ViewModel.Config.SaveSettingsAsync();
+            SyncMusicSourceCardsUi();
+            RefreshSourceHubIfVisible();
+            ViewModel.StatusToast = outcome.Message;
+            if (outcome.Updated)
+            {
+                _ = AutoTestSingleLxScriptAsync(script);
+            }
+        }
+        catch (Exception ex)
+        {
+            ViewModel.StatusToast = $"文件覆盖失败：{ex.Message}";
+        }
+    }
+
+    private async Task ShowPasteLxScriptReplaceDialogAsync(LxScriptItem script)
+    {
+        var pasteBox = new TextBox
+        {
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = 200,
+            MinWidth = 420,
+            PlaceholderText = "在此粘贴新版落雪音源脚本完整源码（原地覆盖并自动保留原内联卡密）..."
+        };
+
+        var dialog = new ContentDialog
+        {
+            Title = $"粘贴新版覆盖 · {script.Name}",
+            Content = pasteBox,
+            PrimaryButtonText = "覆盖并测速",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = this.Content.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var text = pasteBox.Text;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ViewModel.StatusToast = "未输入任何脚本内容";
+            return;
+        }
+
+        var host = App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>();
+        var outcome = host.ReplaceScriptContentInPlace(script, text, null, saveBoundSourceUrl: false);
+        if (!outcome.Ok)
+        {
+            ViewModel.StatusToast = $"覆盖失败：{outcome.Message}";
+            return;
+        }
+
+        SyncSingleScriptToConfig(script);
+        await ViewModel.Config.SaveSettingsAsync();
+        SyncMusicSourceCardsUi();
+        RefreshSourceHubIfVisible();
+        ViewModel.StatusToast = outcome.Message;
+        if (outcome.Updated)
+        {
+            _ = AutoTestSingleLxScriptAsync(script);
+        }
+    }
+
+    private async void OnUpdateAllLxScriptsClick(object sender, RoutedEventArgs e)
+    {
+        var scripts = ViewModel.LxScriptsList.ToList();
+        if (scripts.Count == 0)
+        {
+            ViewModel.StatusToast = "暂未导入任何落雪脚本";
+            return;
+        }
+
+        if (LxScriptsUpdateAllBtn != null) LxScriptsUpdateAllBtn.IsEnabled = false;
+        if (LxScriptsUpdateAllText != null) LxScriptsUpdateAllText.Text = "更新中...";
+
+        int updated = 0, upToDate = 0, failed = 0, skippedLocal = 0;
+        try
+        {
+            foreach (var script in scripts)
+            {
+                if (!script.HasEffectiveUpdateUrl)
+                {
+                    skippedLocal++;
+                    continue;
+                }
+
+                var outcome = await RunSingleLxScriptOnlineUpdateAsync(script, null, showWebDialog: false);
+                if (outcome.Ok)
+                {
+                    if (outcome.Updated) updated++;
+                    else upToDate++;
+                }
+                else
+                {
+                    failed++;
+                }
+            }
+
+            ViewModel.StatusToast = $"全部更新完成：已更新 {updated} 个，已是最新 {upToDate} 个，失败 {failed} 个，跳过 {skippedLocal} 个本地脚本";
+        }
+        finally
+        {
+            if (LxScriptsUpdateAllBtn != null) LxScriptsUpdateAllBtn.IsEnabled = true;
+            if (LxScriptsUpdateAllText != null) LxScriptsUpdateAllText.Text = "全部更新";
+        }
+    }
+
+    private void OnDismissLxUpdateAlertClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not LxScriptItem script) return;
+        App.Services.GetRequiredService<Services.Unblock.LxScriptHostService>().DismissUpdateAlert(script.Id);
+        script.UpdateAlertLog = string.Empty;
+        script.UpdateAlertUrl = string.Empty;
+    }
+
+    private async void OnRefreshOnlineLxScriptClick(object sender, RoutedEventArgs e)
+    {
+        OnLxScriptUpdateClick(sender, e);
+        await Task.CompletedTask;
     }
 
     private void SyncLxScriptsPrimaryState()
@@ -10216,15 +10552,18 @@ public sealed partial class MainWindow : Window
     // --- 模态弹窗 2：音源设置 (MusicSourceSettings.vue) ---
     private void OnOpenMusicSourcesModalClick(object sender, RoutedEventArgs e)
     {
+        SyncLxScriptsDiagnosticsFromHost();
         SyncMusicSourceCardsUi();
         SwitchMusicSourceModalTab("sources");
         MusicSourcesModalOverlay.Visibility = Visibility.Visible;
+        UpdateDynamicEnginePowerState();
         PlayEntranceAnimation(MusicSourcesModalOverlay, 0, 14, 220);
     }
 
     private void OnCloseMusicSourcesModalClick(object sender, RoutedEventArgs e)
     {
         MusicSourcesModalOverlay.Visibility = Visibility.Collapsed;
+        UpdateDynamicEnginePowerState();
     }
 
     private void OnMusicSourceModalTabClick(object sender, RoutedEventArgs e)

@@ -210,12 +210,15 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// 智能休眠电源管理：仅在窗口可见且开启了至少一项动态视觉时才挂载 VSync 垂直同步渲染，休眠时 0% 空转功耗
+    /// 智能休眠电源管理：窗口不可见或打开任意弹窗/抽屉时暂停底层动态主题 VSync 渲染与音频分析器，避免低配机弹窗卡顿掉帧
     /// </summary>
     private void UpdateDynamicEnginePowerState()
     {
         var profile = ViewModel.Theme.GetEffectiveTheme();
-        bool visible = IsMainWindowActivelyVisible();
+        bool hasModalOpen = MusicSourcesModalOverlay?.Visibility == Visibility.Visible ||
+                            QueueDrawerOverlay?.Visibility == Visibility.Visible ||
+                            ThemeCenterModalOverlay?.Visibility == Visibility.Visible;
+        bool visible = IsMainWindowActivelyVisible() && !hasModalOpen;
 
         // 1. 视频壁纸智能播放/暂停
         bool wantVideo = visible &&
@@ -934,8 +937,9 @@ public sealed partial class MainWindow
             }
         }
 
-        // 3. 推进左下角黑胶唱片旋转动画（纯合成器 Visual 旋转，避免 UI 线程改写 XAML RotateTransform）
-        if (profile.CoverArtShape == "VinylSpin" && ViewModel.IsPlaying)
+        // 3. 推进左下角黑胶唱片旋转动画（展开全屏歌词页时暂停底栏旋转与脉冲动画，降低后台合成开销）
+        bool isFullImmersiveOpen = ImmersiveLyricOverlay?.Visibility == Visibility.Visible;
+        if (!isFullImmersiveOpen && profile.CoverArtShape == "VinylSpin" && ViewModel.IsPlaying)
         {
             double spinBoost = wantAudio ? (overall * 22.0 + beat * 16.0) : 0.0;
             _vinylRotationAngle = (_vinylRotationAngle + dt * (32.0 + spinBoost)) % 360.0;
@@ -946,8 +950,8 @@ public sealed partial class MainWindow
             _bottomCoverVisual.RotationAngleInDegrees = (float)_vinylRotationAngle;
         }
 
-        // 4. 推进播放栏顶沿流光律动呼吸灯带（音频开启时实时随低频鼓点脉冲，否则平稳正弦呼吸）
-        if (profile.EnablePlayBarRhythmGlow && ViewModel.IsPlaying && PlayBarRhythmGlowBar.Visibility == Visibility.Visible)
+        // 4. 推进播放栏顶沿流光律动呼吸灯带（全屏页展开时暂停底栏律动，音频开启时实时随低频鼓点脉冲）
+        if (!isFullImmersiveOpen && profile.EnablePlayBarRhythmGlow && ViewModel.IsPlaying && PlayBarRhythmGlowBar.Visibility == Visibility.Visible)
         {
             _rhythmGlowVisual ??= ElementCompositionPreview.GetElementVisual(PlayBarRhythmGlowBar);
             if (wantAudio)

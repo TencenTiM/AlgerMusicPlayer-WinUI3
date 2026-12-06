@@ -10936,6 +10936,10 @@ self.window=self;self.global=self;
           });
         } else if (eventName === "updateAlert") {
           postLog("info", "[LxScript][updateAlert]", data);
+          postToHost({
+            type: "update-alert",
+            data
+          });
         }
         return Promise.resolve();
       },

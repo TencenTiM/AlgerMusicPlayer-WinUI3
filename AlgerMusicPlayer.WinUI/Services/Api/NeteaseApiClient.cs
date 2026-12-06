@@ -488,27 +488,38 @@ public class NeteaseApiClient
     /// </summary>
     public async Task<PlaylistItem?> GetPlaylistDetailAsync(long playlistId)
     {
+        PlaylistItem? playlist = null;
+        var trackIds = new List<long>();
+
         using var doc = await PostWeApiAsync(
             "v6/playlist/detail",
             new { id = playlistId, n = 100000, s = 8 },
             $"/playlist/detail?id={playlistId}");
-        if (doc == null || !doc.RootElement.TryGetProperty("playlist", out var plElem))
+        if (doc != null && doc.RootElement.TryGetProperty("playlist", out var plElem))
         {
-            return null;
-        }
-
-        var playlist = ParsePlaylistElement(plElem);
-
-        // 若 trackIds 数量大于 tracks 返回数量，分批拉取完整歌曲详情
-        var trackIds = new List<long>();
-        if (plElem.TryGetProperty("trackIds", out var trackIdsElem) && trackIdsElem.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var tid in trackIdsElem.EnumerateArray())
+            playlist = ParsePlaylistElement(plElem);
+            if (plElem.TryGetProperty("trackIds", out var trackIdsElem) && trackIdsElem.ValueKind == JsonValueKind.Array)
             {
-                var id = tid.GetLongProp("id");
-                if (id > 0) trackIds.Add(id);
+                foreach (var tid in trackIdsElem.EnumerateArray())
+                {
+                    var id = tid.GetLongProp("id");
+                    if (id > 0) trackIds.Add(id);
+                }
             }
         }
+
+        // 对齐交接文档 3.3：匿名或 weapi 风控返回空时，自动降级公开接口 api/v3/playlist/detail → api/v6/playlist/detail
+        if (playlist == null || (playlist.Tracks.Count == 0 && trackIds.Count == 0))
+        {
+            var fallback = await TryGetPublicNeteasePlaylistDetailAsync(playlistId);
+            if (fallback != null)
+            {
+                playlist = fallback.Value.Playlist;
+                trackIds = fallback.Value.TrackIds;
+            }
+        }
+
+        if (playlist == null) return null;
 
         if (trackIds.Count > playlist.Tracks.Count)
         {
@@ -520,6 +531,53 @@ public class NeteaseApiClient
         }
 
         return playlist;
+    }
+
+    private async Task<(PlaylistItem Playlist, List<long> TrackIds)?> TryGetPublicNeteasePlaylistDetailAsync(long playlistId)
+    {
+        string[] publicUrls =
+        [
+            $"https://music.163.com/api/v3/playlist/detail?id={playlistId}&n=1000",
+            $"https://music.163.com/api/v6/playlist/detail?id={playlistId}&n=1000"
+        ];
+
+        foreach (var url in publicUrls)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.Referrer = new Uri("https://music.163.com/");
+                req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
+                using var resp = await _httpClient.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) continue;
+
+                var json = await resp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("playlist", out var plElem) || plElem.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                var pl = ParsePlaylistElement(plElem);
+                var ids = new List<long>();
+                if (plElem.TryGetProperty("trackIds", out var tids) && tids.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var tid in tids.EnumerateArray())
+                    {
+                        var id = tid.GetLongProp("id");
+                        if (id > 0) ids.Add(id);
+                    }
+                }
+                if (pl.Tracks.Count > 0 || ids.Count > 0 || !string.IsNullOrWhiteSpace(pl.Name))
+                {
+                    return (pl, ids);
+                }
+            }
+            catch
+            {
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -1742,6 +1800,15 @@ public class NeteaseApiClient
             return m.Success ? m.Groups[1].Value.Trim() : def;
         }
 
+        var homepage = ExtractTag("homepage", string.Empty);
+        var updateUrl = ExtractTag("updateUrl", string.Empty);
+        if (string.IsNullOrWhiteSpace(updateUrl)) updateUrl = ExtractTag("downloadUrl", string.Empty);
+        if (string.IsNullOrWhiteSpace(updateUrl)) updateUrl = ExtractTag("scriptUrl", string.Empty);
+        if (string.IsNullOrWhiteSpace(updateUrl) && LxScriptItem.LooksLikeDirectScriptUrl(homepage))
+        {
+            updateUrl = homepage;
+        }
+
         return new LxScriptItem
         {
             Id = $"lx_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}",
@@ -1749,7 +1816,8 @@ public class NeteaseApiClient
             Version = ExtractTag("version", "1.0.0"),
             Author = ExtractTag("author", "LX Community"),
             Description = ExtractTag("description", "落雪音源脚本"),
-            Homepage = ExtractTag("homepage", string.Empty),
+            Homepage = homepage,
+            UpdateUrl = updateUrl,
             ScriptContent = scriptContent
         };
     }

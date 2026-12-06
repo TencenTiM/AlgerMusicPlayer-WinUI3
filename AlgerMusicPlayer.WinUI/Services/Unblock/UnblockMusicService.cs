@@ -16,7 +16,7 @@ public class UnblockMusicService
     private readonly ConfigService _configService;
     private readonly HttpClient _httpClient;
 
-    public static readonly string[] AllPlatforms = ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic", "qq", "joox"];
+    public static readonly string[] AllPlatforms = ["bilibili", "qishui", "kuwo"];
 
     private const string GdStudioHost = "music.gdstudio.org";
     private const string GdStudioHomeUrl = "https://music.gdstudio.org/";
@@ -81,10 +81,6 @@ public class UnblockMusicService
             ProbeBuiltInEndpointAsync("bilibili", "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=music&page=1&page_size=1", ct),
             ProbeBuiltInEndpointAsync("qishui", "https://music.douyin.com/qishui/share/track?track_id=7279325958268028988", ct),
             ProbeBuiltInEndpointAsync("kuwo", "http://search.kuwo.cn/r.s?client=kt&all=test&pn=0&rn=1&ft=music&encoding=utf8&rformat=json", ct),
-            ProbeBuiltInEndpointAsync("kugou", "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=test&page=1&pagesize=1", ct),
-            ProbeBuiltInEndpointAsync("gdmusic", GdStudioTimeUrl, ct),
-            ProbeBuiltInEndpointAsync("migu", GdStudioTimeUrl, ct),
-            ProbeBuiltInEndpointAsync("pyncmd", "https://api.vkeys.cn/v2/music/netease", ct),
             ProbeBuiltInEndpointAsync("netease", "https://music.163.com/", ct)
         };
 
@@ -1434,8 +1430,8 @@ public class UnblockMusicService
             if (!ct.IsCancellationRequested)
             {
                 var (_, _, err) = _lxHost.GetScriptDiagnostics(script.Id);
-                LastFailureReason = err ?? "未返回有效完整音频地址";
-                RecordSourceLatency($"lx:{script.Id}", -1, false, LastFailureReason);
+                LastFailureReason = err ?? "该脚本暂未返回该曲的有效完整音频";
+                // 对齐交接文档 4.3：单曲 404/未命中绝不将整份脚本标成全局不可用（仅保留真实失败原因用于播放提示）
             }
             return (null, script.Name);
         }

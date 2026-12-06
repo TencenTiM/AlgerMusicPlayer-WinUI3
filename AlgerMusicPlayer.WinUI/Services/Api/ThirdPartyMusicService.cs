@@ -124,6 +124,11 @@ public sealed class ThirdPartyMusicService
                 ("10000000", "全部推荐"), ("165", "华语"), ("6", "流行"), ("136", "经典"),
                 ("145", "国风"), ("11", "摇滚"), ("28", "民谣"), ("24", "电子"), ("39", "ACG"), ("15", "轻音乐")
             ],
+            "bili" or "bilibili" =>
+            [
+                ("精选合集", "精选音乐合集"), ("Hi-Res无损", "Hi-Res 无损"), ("华语热歌", "华语热歌"),
+                ("现场Live", "现场 Live"), ("ACG燃曲", "ACG 燃曲"), ("翻唱精选", "优质翻唱")
+            ],
             "qishui" =>
             [
                 ("抖音热歌", "抖音热歌"), ("华语流行", "华语流行"), ("车载DJ", "车载DJ"), ("伤感情歌", "伤感情歌"),
@@ -183,6 +188,7 @@ public sealed class ThirdPartyMusicService
         var normalized = sourceKey.ToLowerInvariant();
         return normalized switch
         {
+            "bili" or "bilibili" => await GetBilibiliRecommendPlaylistsAsync(categoryKey, page, pageSize, ct),
             "tx" or "qq" => await GetQqRecommendPlaylistsAsync(categoryKey, page, pageSize, ct),
             "qishui" => await GetQishuiRecommendPlaylistsAsync(categoryKey, page, ct),
             "kg" or "kugou" => await GetKugouRecommendPlaylistsAsync(categoryKey, page, pageSize, ct),
@@ -208,6 +214,7 @@ public sealed class ThirdPartyMusicService
         var src = summary.Source.ToLowerInvariant();
         var detail = src switch
         {
+            "bili" or "bilibili" => await GetBilibiliPlaylistDetailAsync(summary, ct),
             "kugou" or "kg" => await GetKugouPlaylistDetailAsync(summary, ct),
             "kuwo" or "kw" => await GetKuwoPlaylistDetailAsync(summary, ct),
             "migu" or "mg" => await GetMiguPlaylistDetailAsync(summary, ct),
@@ -639,6 +646,26 @@ public sealed class ThirdPartyMusicService
         if (rawDuration <= 0) rawDuration = info.GetLongProp("duration");
         long durationMs = rawDuration > 0 && rawDuration < 10000 ? rawDuration * 1000L : rawDuration;
 
+        // 对齐交接文档 4.2：识别汽水 SVIP 专属曲目并标记 Fee = 1
+        bool isQishuiVip = GetBoolProp(info, "only_vip_playable") ||
+                           GetBoolProp(track, "only_vip_playable") ||
+                           info.GetIntProp("player_type") == 2 ||
+                           track.GetIntProp("player_type") == 2;
+        if (!isQishuiVip &&
+            (track.TryGetProperty("commerce_info", out var commEl) || info.TryGetProperty("commerce_info", out commEl)) &&
+            commEl.ValueKind == global::System.Text.Json.JsonValueKind.Object &&
+            commEl.GetIntProp("payment_type") != 0)
+        {
+            isQishuiVip = true;
+        }
+        if (!isQishuiVip &&
+            (track.TryGetProperty("icon_info", out var iconEl) || info.TryGetProperty("icon_info", out iconEl)) &&
+            iconEl.ValueKind == global::System.Text.Json.JsonValueKind.Object &&
+            iconEl.GetStringProp("type").Contains("vip", StringComparison.OrdinalIgnoreCase))
+        {
+            isQishuiVip = true;
+        }
+
         return new SongItem
         {
             Id = $"qishui_{trackId}",
@@ -647,9 +674,10 @@ public sealed class ThirdPartyMusicService
             Album = new AlbumItem { Name = GlobalHtmlDecode(albumName), PicUrl = coverUrl },
             DurationMs = durationMs,
             Source = "qishui",
+            Fee = isQishuiVip ? 1 : 0,
             QishuiTrackId = trackId,
             PicUrl = coverUrl,
-            NativeQualityHint = "汽水臻音"
+            NativeQualityHint = isQishuiVip ? "VIP" : "汽水臻音"
         };
     }
 
@@ -752,7 +780,7 @@ public sealed class ThirdPartyMusicService
 
             if (doc == null || !doc.RootElement.TryGetProperty("data", out var dataEl))
             {
-                if (page == 0) return null;
+                // OpenSDK 对个人分享歌单常返回空或「记录不存在」，此处不要早退，继续落到网页端与分享页 SSR 兜底
                 break;
             }
 
@@ -863,7 +891,16 @@ public sealed class ThirdPartyMusicService
 
         if (tracks.Count == 0)
         {
-            await TryPopulateQishuiSharePlaylistFallbackAsync(summary.ThirdPartyId, tracks, seenIds, ct);
+            var (ssrTitle, ssrDesc, ssrCover, ssrCreator) = await TryPopulateQishuiSharePlaylistFallbackAsync(summary.ThirdPartyId, tracks, seenIds, ct);
+            if (!string.IsNullOrWhiteSpace(ssrTitle) && (string.IsNullOrWhiteSpace(title) || title == "汽水歌单")) title = ssrTitle;
+            if (!string.IsNullOrWhiteSpace(ssrDesc) && string.IsNullOrWhiteSpace(desc)) desc = ssrDesc;
+            if (!string.IsNullOrWhiteSpace(ssrCover) && !ImageUriHelper.HasRealImageUrl(cover)) cover = ssrCover;
+            if (!string.IsNullOrWhiteSpace(ssrCreator) && (string.IsNullOrWhiteSpace(creatorName) || creatorName == "汽水音乐")) creatorName = ssrCreator;
+        }
+
+        if (tracks.Count == 0 && string.IsNullOrWhiteSpace(title))
+        {
+            return null;
         }
 
         if (ImageUriHelper.HasRealImageUrl(cover))
@@ -915,27 +952,49 @@ public sealed class ThirdPartyMusicService
         }
     }
 
-    private async Task TryPopulateQishuiSharePlaylistFallbackAsync(
+    private async Task<(string Title, string Desc, string Cover, string Creator)> TryPopulateQishuiSharePlaylistFallbackAsync(
         string playlistId, List<SongItem> tracks, HashSet<string> seenIds, CancellationToken ct)
     {
+        string ssrTitle = string.Empty;
+        string ssrDesc = string.Empty;
+        string ssrCover = string.Empty;
+        string ssrCreator = string.Empty;
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, $"https://music.douyin.com/qishui/share/playlist?playlist_id={Uri.EscapeDataString(playlistId)}");
             req.Headers.Referrer = new Uri("https://music.douyin.com/");
+            // 对齐交接文档 3.3：使用移动端 UA 访问汽水分享页以确保返回含 _ROUTER_DATA 的完整 SSR HTML
+            req.Headers.UserAgent.Clear();
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1");
             await _platformAuth.ApplyAuthHeadersAsync(AuthMusicPlatform.Qishui, req, ct);
             using var resp = await _authedHttpClient.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode) return;
+            if (!resp.IsSuccessStatusCode) return (ssrTitle, ssrDesc, ssrCover, ssrCreator);
 
             var html = await resp.Content.ReadAsStringAsync(ct);
             var routerJson = ExtractBalancedJsonAfterMarker(html, "_ROUTER_DATA");
-            if (string.IsNullOrWhiteSpace(routerJson)) return;
+            if (string.IsNullOrWhiteSpace(routerJson)) return (ssrTitle, ssrDesc, ssrCover, ssrCreator);
 
             using var doc = global::System.Text.Json.JsonDocument.Parse(routerJson);
-            if (!doc.RootElement.TryGetProperty("loaderData", out var ld)) return;
+            if (!doc.RootElement.TryGetProperty("loaderData", out var ld)) return (ssrTitle, ssrDesc, ssrCover, ssrCreator);
             foreach (var prop in ld.EnumerateObject())
             {
                 if (prop.Value.ValueKind != global::System.Text.Json.JsonValueKind.Object) continue;
-                foreach (var arrName in new[] { "trackList", "media_entities", "tracks" })
+
+                // 读取 playlist_page.playlistInfo（标题/简介/封面/创建者）
+                if (prop.Value.TryGetProperty("playlistInfo", out var plInfo) && plInfo.ValueKind == global::System.Text.Json.JsonValueKind.Object)
+                {
+                    ssrTitle = FirstNonEmpty(plInfo.GetStringProp("title"), plInfo.GetStringProp("name"), ssrTitle);
+                    ssrDesc = FirstNonEmpty(plInfo.GetStringProp("desc"), plInfo.GetStringProp("description"), ssrDesc);
+                    var parsedCov = TryExtractQishuiNodeCover(plInfo);
+                    if (!string.IsNullOrWhiteSpace(parsedCov)) ssrCover = parsedCov;
+                    if (plInfo.TryGetProperty("owner", out var own) && own.ValueKind == global::System.Text.Json.JsonValueKind.Object)
+                    {
+                        ssrCreator = FirstNonEmpty(own.GetStringProp("nickname"), own.GetStringProp("name"), ssrCreator);
+                    }
+                }
+
+                // 覆盖 medias（个人分享歌单主数组）、trackList、media_entities、tracks
+                foreach (var arrName in new[] { "medias", "trackList", "media_entities", "tracks" })
                 {
                     if (prop.Value.TryGetProperty(arrName, out var arr) && arr.ValueKind == global::System.Text.Json.JsonValueKind.Array)
                     {
@@ -954,6 +1013,7 @@ public sealed class ThirdPartyMusicService
         catch
         {
         }
+        return (ssrTitle, ssrDesc, ssrCover, ssrCreator);
     }
 
     private async Task<List<SongItem>> GetQishuiBoardAsync(string boardKey, CancellationToken ct)
@@ -3747,6 +3807,17 @@ public sealed class ThirdPartyMusicService
 
     private static SongItem? ParseQqSongElement(JsonElement item)
     {
+        // 对齐交接文档 4.2：过滤完全下架不可播的 QQ 曲目（action.switch === 0）
+        if (item.TryGetProperty("action", out var actionEl) &&
+            actionEl.ValueKind == JsonValueKind.Object &&
+            actionEl.TryGetProperty("switch", out var swEl) &&
+            swEl.ValueKind == JsonValueKind.Number &&
+            swEl.TryGetInt64(out var swVal) &&
+            swVal == 0)
+        {
+            return null;
+        }
+
         var mid = item.GetStringProp("mid");
         if (string.IsNullOrWhiteSpace(mid)) mid = item.GetStringProp("songmid");
         var name = item.GetStringProp("name");
@@ -3873,6 +3944,10 @@ public sealed class ThirdPartyMusicService
 
     private static SongItem? ParseKugouSongElement(JsonElement item)
     {
+        // 对齐交接文档 4.2：过滤高权限不可播酷狗曲目（privilege >= 10）
+        int privilege = item.GetIntProp("privilege");
+        if (privilege >= 10) return null;
+
         var stdHash = item.GetStringProp("hash");
         var hqHash = item.GetStringProp("320hash");
         var sqHash = item.GetStringProp("sqhash");
@@ -4048,6 +4123,14 @@ public sealed class ThirdPartyMusicService
                 {
                     foreach (var item in arr.EnumerateArray())
                     {
+                        // 对齐交接文档 4.2：过滤酷我下架与 VIP 付费曲目，确保内置酷我直接可播
+                        if (item.GetIntProp("online", 1) == 0 ||
+                            item.GetIntProp("cannotOnlinePlay", 0) == 1 ||
+                            GetBoolProp(item, "isListenFee"))
+                        {
+                            continue;
+                        }
+
                         var rid = FirstNonEmpty(item.GetStringProp("rid"), item.GetStringProp("musicrid").Replace("MUSIC_", "", StringComparison.OrdinalIgnoreCase));
                         var name = GlobalHtmlDecode(item.GetStringProp("name"));
                         if (string.IsNullOrWhiteSpace(rid) || string.IsNullOrWhiteSpace(name)) continue;
@@ -4085,14 +4168,20 @@ public sealed class ThirdPartyMusicService
                 return pageSongs;
             }
 
-            var pageTasks = new[] { FetchWapiPageAsync(1), FetchWapiPageAsync(2) };
+            // 并发拉取前 5 页（rn=30 × 5）过滤掉付费与下架曲目，确保可播免费曲目充足（对齐交接文档 4.2）
+            var pageTasks = new[] { FetchWapiPageAsync(1), FetchWapiPageAsync(2), FetchWapiPageAsync(3), FetchWapiPageAsync(4), FetchWapiPageAsync(5) };
             var pages = await Task.WhenAll(pageTasks);
             foreach (var pSongs in pages)
             {
                 foreach (var s in pSongs)
                 {
-                    if (seenIds.Add(s.Id)) list.Add(s);
+                    if (seenIds.Add(s.Id))
+                    {
+                        list.Add(s);
+                        if (list.Count >= 60) break;
+                    }
                 }
+                if (list.Count >= 60) break;
             }
             if (list.Count > 0) return list;
         }
@@ -4174,6 +4263,119 @@ public sealed class ThirdPartyMusicService
         }
 
         return fallback;
+    }
+
+    private async Task<List<PlaylistItem>> GetBilibiliRecommendPlaylistsAsync(string categoryKey, int page, int pageSize, CancellationToken ct)
+    {
+        var list = new List<PlaylistItem>();
+        try
+        {
+            var kw = categoryKey switch
+            {
+                "Hi-Res无损" => "Hi-Res 无损音乐 合集 多P",
+                "华语热歌" => "华语流行 热歌 精选 合集",
+                "现场Live" => "Live 演唱会 音乐 现场合集",
+                "ACG燃曲" => "ACG 动漫音乐 燃曲 精选",
+                "翻唱精选" => "高能翻唱 精选 音乐",
+                _ => "精选音乐 歌单 完整版"
+            };
+            var videos = await _bilibiliService.SearchVideosAsync(kw, Math.Max(1, page), Math.Clamp(pageSize, 12, 30));
+            foreach (var v in videos)
+            {
+                if (string.IsNullOrWhiteSpace(v.Bvid)) continue;
+                int durSec = ParseBilibiliDurationSeconds(v.Duration);
+                // 过滤 1–3 小时超长单视频串烧合集，保留精品单曲/多 P 音乐辑
+                if (durSec > 50 * 60) continue;
+
+                var cover = ImageUriHelper.Normalize(v.Pic, ImageUriHelper.DefaultCoverUri);
+                list.Add(new PlaylistItem
+                {
+                    Id = v.Aid > 0 ? v.Aid : Math.Abs(v.Bvid.GetHashCode()),
+                    Source = "bilibili",
+                    ThirdPartyId = v.Bvid,
+                    Name = v.Title,
+                    CoverImgUrl = cover,
+                    CreatorName = string.IsNullOrWhiteSpace(v.Author) ? "B站UP主" : v.Author,
+                    PlayCount = v.ViewCount,
+                    Description = v.Description
+                });
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
+    private async Task<PlaylistItem?> GetBilibiliPlaylistDetailAsync(PlaylistItem summary, CancellationToken ct)
+    {
+        var bvid = summary.ThirdPartyId;
+        if (string.IsNullOrWhiteSpace(bvid)) return null;
+        try
+        {
+            var video = await _bilibiliService.GetVideoDetailAsync(bvid);
+            if (video == null) return null;
+
+            var cover = ImageUriHelper.Normalize(video.Pic, summary.CoverImgUrl);
+            var detail = new PlaylistItem
+            {
+                Id = video.Aid > 0 ? video.Aid : summary.Id,
+                Source = "bilibili",
+                ThirdPartyId = video.Bvid,
+                Name = string.IsNullOrWhiteSpace(video.Title) ? summary.Name : video.Title,
+                CoverImgUrl = cover,
+                Description = string.IsNullOrWhiteSpace(video.Description) ? summary.Description : video.Description,
+                CreatorName = string.IsNullOrWhiteSpace(video.Author) ? "B站UP主" : video.Author,
+                PlayCount = video.ViewCount > 0 ? video.ViewCount : summary.PlayCount
+            };
+
+            if (video.Pages.Count > 0)
+            {
+                foreach (var p in video.Pages)
+                {
+                    if (p.DurationSeconds > 50 * 60) continue;
+                    var partName = string.IsNullOrWhiteSpace(p.Part) ? detail.Name : p.Part;
+                    detail.Tracks.Add(new SongItem
+                    {
+                        Id = $"bili_{video.Bvid}_{p.Cid}",
+                        Name = partName,
+                        Artists = [new ArtistItem { Name = detail.CreatorName }],
+                        Album = new AlbumItem { Name = detail.Name, PicUrl = cover },
+                        PicUrl = cover,
+                        DurationMs = p.DurationSeconds * 1000L,
+                        Source = "bilibili",
+                        BilibiliAid = video.Aid,
+                        BilibiliBvid = video.Bvid,
+                        BilibiliCid = p.Cid,
+                        NativeQualityHint = "DASH",
+                        DisplayIndex = detail.Tracks.Count + 1
+                    });
+                }
+            }
+            else
+            {
+                detail.Tracks.Add(new SongItem
+                {
+                    Id = $"bili_{video.Bvid}",
+                    Name = detail.Name,
+                    Artists = [new ArtistItem { Name = detail.CreatorName }],
+                    Album = new AlbumItem { Name = "B站音频", PicUrl = cover },
+                    PicUrl = cover,
+                    Source = "bilibili",
+                    BilibiliAid = video.Aid,
+                    BilibiliBvid = video.Bvid,
+                    NativeQualityHint = "DASH",
+                    DisplayIndex = 1
+                });
+            }
+
+            detail.TrackCount = detail.Tracks.Count;
+            return detail;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task<List<SongItem>> GetBilibiliBoardSongsAsync(string boardKey, CancellationToken ct)
@@ -4286,20 +4488,17 @@ public sealed class ThirdPartyMusicService
             }
             var enabled = (enabledBuiltInSources != null && enabledBuiltInSources.Count > 0)
                 ? enabledBuiltInSources
-                : ["bilibili", "kuwo", "qishui", "kugou", "migu", "pyncmd", "gdmusic"];
+                : ["bilibili", "kuwo", "qishui"];
 
-            // 按文档顺序：bili / kw / qishui 优先
+            // 按文档 4.1：builtin_all 仅聚合实测可用的 bilibili / kuwo / qishui 曲库
             var orderedSources = enabled
                 .Select(x => x.Trim().ToLowerInvariant())
+                .Where(x => x is "bilibili" or "bili" or "kuwo" or "kw" or "qishui")
                 .OrderBy(x => x switch
                 {
-                    "bilibili" => 0,
-                    "kuwo" => 1,
+                    "bilibili" or "bili" => 0,
+                    "kuwo" or "kw" => 1,
                     "qishui" => 2,
-                    "gdmusic" => 3,
-                    "kugou" => 4,
-                    "migu" => 5,
-                    "pyncmd" => 6,
                     _ => 10
                 });
             foreach (var src in orderedSources)
@@ -5267,7 +5466,8 @@ public sealed class ThirdPartyMusicService
 
             for (int pn = 0; pn < 3; pn++)
             {
-                var url = $"http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid={Uri.EscapeDataString(pid)}&pn={pn}&rn=100&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1";
+                // 对齐交接文档 3.3：统一使用 HTTPS 接口并单页拉取 150 首
+                var url = $"https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid={Uri.EscapeDataString(pid)}&pn={pn}&rn=150&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1";
                 string json;
                 try
                 {
@@ -5321,6 +5521,12 @@ public sealed class ThirdPartyMusicService
                     foreach (var item in arr.EnumerateArray())
                     {
                         pageRawCount++;
+                        if (item.GetIntProp("online", 1) == 0 ||
+                            item.GetIntProp("cannotOnlinePlay", 0) == 1 ||
+                            GetBoolProp(item, "isListenFee"))
+                        {
+                            continue;
+                        }
                         var rid = item.GetStringProp("id");
                         var name = GlobalHtmlDecode(item.GetStringProp("name"));
                         if (string.IsNullOrWhiteSpace(rid) || string.IsNullOrWhiteSpace(name)) continue;

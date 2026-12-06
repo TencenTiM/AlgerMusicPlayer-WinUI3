@@ -1040,6 +1040,7 @@ public partial class LxScriptItem : ObservableObject
     public string Author { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     public string Homepage { get; set; } = string.Empty;
+    public string UpdateUrl { get; set; } = string.Empty;
     public string ScriptContent { get; set; } = string.Empty;
     public string SourceUrl { get; set; } = string.Empty;
 
@@ -1142,8 +1143,196 @@ public partial class LxScriptItem : ObservableObject
         OnPropertyChanged(nameof(ApiKeyButtonVisibility));
         OnPropertyChanged(nameof(ApiKeyButtonText));
         OnPropertyChanged(nameof(RefreshOnlineButtonVisibility));
+        OnPropertyChanged(nameof(HasEffectiveUpdateUrl));
+        OnPropertyChanged(nameof(UpdateButtonTooltip));
+        OnPropertyChanged(nameof(UpdateAlertVisibility));
+        OnPropertyChanged(nameof(UpdateAlertSummary));
         OnPropertyChanged(nameof(DisplayMeta));
     }
+
+    private string _updateAlertLog = string.Empty;
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string UpdateAlertLog
+    {
+        get => _updateAlertLog;
+        set
+        {
+            if (SetProperty(ref _updateAlertLog, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(UpdateAlertVisibility));
+                OnPropertyChanged(nameof(UpdateAlertSummary));
+            }
+        }
+    }
+
+    private string _updateAlertUrl = string.Empty;
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string UpdateAlertUrl
+    {
+        get => _updateAlertUrl;
+        set
+        {
+            if (SetProperty(ref _updateAlertUrl, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(UpdateAlertVisibility));
+                OnPropertyChanged(nameof(HasEffectiveUpdateUrl));
+                OnPropertyChanged(nameof(UpdateButtonTooltip));
+            }
+        }
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Visibility UpdateAlertVisibility =>
+        !string.IsNullOrWhiteSpace(_updateAlertLog) || !string.IsNullOrWhiteSpace(_updateAlertUrl)
+            ? Microsoft.UI.Xaml.Visibility.Visible
+            : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string UpdateAlertSummary
+    {
+        get
+        {
+            var raw = (_updateAlertLog ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (string.IsNullOrEmpty(raw)) return "脚本推送了新版本更新";
+            return raw.Length > 100 ? raw[..100] + "..." : raw;
+        }
+    }
+
+    /// <summary>
+    /// 判断 URL 是否像脚本直链（用于过滤普通 GitHub 主页不被误当 @homepage 下载地址）
+    /// </summary>
+    public static bool LooksLikeDirectScriptUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return false;
+        if (uri.Scheme is not ("http" or "https")) return false;
+
+        var path = uri.AbsolutePath.ToLowerInvariant();
+        var host = uri.Host.ToLowerInvariant();
+        var query = uri.Query.ToLowerInvariant();
+        return path.EndsWith(".js", StringComparison.Ordinal) ||
+               path.EndsWith(".mjs", StringComparison.Ordinal) ||
+               path.EndsWith(".txt", StringComparison.Ordinal) ||
+               path.Contains("/script/", StringComparison.Ordinal) ||
+               path.Contains("/raw/", StringComparison.Ordinal) ||
+               host.Contains("raw.githubusercontent.com", StringComparison.Ordinal) ||
+               host.Contains("cdn.jsdelivr.net", StringComparison.Ordinal) ||
+               query.Contains("key=", StringComparison.Ordinal) ||
+               query.Contains("apikey=", StringComparison.Ordinal) ||
+               query.Contains("api_key=", StringComparison.Ordinal) ||
+               query.Contains("token=", StringComparison.Ordinal);
+    }
+
+    private static readonly global::System.Text.RegularExpressions.Regex HeaderUpdateTagRegex =
+        new(@"@(updateUrl|downloadUrl|scriptUrl|homepage)\s+(https?://[^\s*'""<>]+)", global::System.Text.RegularExpressions.RegexOptions.IgnoreCase | global::System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// 按优先级解析脚本的有效在线更新地址：SourceUrl > 头部 @updateUrl/@downloadUrl/@scriptUrl/直链@homepage > updateAlert.updateUrl
+    /// </summary>
+    public static string? ResolveEffectiveUpdateUrl(LxScriptItem? script, string? alertUpdateUrl = null)
+    {
+        if (script == null) return null;
+
+        if (!string.IsNullOrWhiteSpace(script.SourceUrl) &&
+            Uri.TryCreate(script.SourceUrl.Trim(), UriKind.Absolute, out var srcUri) &&
+            srcUri.Scheme is "http" or "https")
+        {
+            return srcUri.AbsoluteUri;
+        }
+
+        if (!string.IsNullOrWhiteSpace(script.UpdateUrl) &&
+            Uri.TryCreate(script.UpdateUrl.Trim(), UriKind.Absolute, out var updUri) &&
+            updUri.Scheme is "http" or "https")
+        {
+            return updUri.AbsoluteUri;
+        }
+
+        if (!string.IsNullOrWhiteSpace(script.ScriptContent))
+        {
+            var headerMatch = global::System.Text.RegularExpressions.Regex.Match(script.ScriptContent, @"^\s*/\*[\s\S]*?\*/");
+            var scope = headerMatch.Success ? headerMatch.Value : script.ScriptContent[..Math.Min(script.ScriptContent.Length, 2048)];
+            string? fallbackHomepage = null;
+            foreach (global::System.Text.RegularExpressions.Match m in HeaderUpdateTagRegex.Matches(scope))
+            {
+                var tag = m.Groups[1].Value.Trim().ToLowerInvariant();
+                var candidate = m.Groups[2].Value.Trim().TrimEnd('.', ',', ';', ')', ']', '}');
+                if (tag is "updateurl" or "downloadurl" or "scripturl")
+                {
+                    return candidate;
+                }
+                if (tag == "homepage" && LooksLikeDirectScriptUrl(candidate))
+                {
+                    fallbackHomepage ??= candidate;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(fallbackHomepage))
+            {
+                return fallbackHomepage;
+            }
+        }
+
+        var alertCandidate = !string.IsNullOrWhiteSpace(alertUpdateUrl) ? alertUpdateUrl : script.UpdateAlertUrl;
+        if (!string.IsNullOrWhiteSpace(alertCandidate) &&
+            Uri.TryCreate(alertCandidate.Trim(), UriKind.Absolute, out var alertUri) &&
+            alertUri.Scheme is "http" or "https")
+        {
+            return alertUri.AbsoluteUri;
+        }
+
+        return null;
+    }
+
+    public static string? ExtractInlineApiKeyValue(string? scriptContent)
+    {
+        if (string.IsNullOrWhiteSpace(scriptContent)) return null;
+        var m = InlineApiKeyFilledRegex.Match(scriptContent);
+        return m.Success && !string.IsNullOrWhiteSpace(m.Groups[1].Value) ? m.Groups[1].Value : null;
+    }
+
+    public static string RestoreInlineApiKeyIfEmpty(string newContent, string? oldApiKey)
+    {
+        if (string.IsNullOrWhiteSpace(newContent) || string.IsNullOrWhiteSpace(oldApiKey)) return newContent;
+        var emptyDeclRegex = new global::System.Text.RegularExpressions.Regex(
+            @"((?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*)([""'])\s*\2");
+        if (!emptyDeclRegex.IsMatch(newContent)) return newContent;
+        var escaped = oldApiKey.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("'", "\\'");
+        return emptyDeclRegex.Replace(newContent, m => $"{m.Groups[1].Value}{m.Groups[2].Value}{escaped}{m.Groups[2].Value}", 1);
+    }
+
+    public static string? ExtractQueryApiKey(string? sourceUrl)
+    {
+        if (string.IsNullOrWhiteSpace(sourceUrl) ||
+            !Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var uri) ||
+            string.IsNullOrEmpty(uri.Query))
+        {
+            return null;
+        }
+
+        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0) continue;
+            var k = Uri.UnescapeDataString(pair[..eq]).Trim();
+            var v = Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
+            if ((k.Equals("key", StringComparison.OrdinalIgnoreCase) ||
+                 k.Equals("apikey", StringComparison.OrdinalIgnoreCase) ||
+                 k.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
+                 k.Equals("token", StringComparison.OrdinalIgnoreCase)) &&
+                !string.IsNullOrWhiteSpace(v))
+            {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public bool HasEffectiveUpdateUrl => !string.IsNullOrWhiteSpace(ResolveEffectiveUpdateUrl(this));
+
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public string UpdateButtonTooltip => HasEffectiveUpdateUrl
+        ? "在线检查并原地更新脚本（自动保留卡密与配置）"
+        : "本地脚本更新：选择文件覆盖、绑定在线链接或粘贴新版";
 
     private static readonly global::System.Text.RegularExpressions.Regex InlineApiKeyDeclRegex =
         new(@"(?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*[""']", global::System.Text.RegularExpressions.RegexOptions.Compiled);

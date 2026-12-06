@@ -92,8 +92,8 @@ public class ConfigService
                 Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "AlgerMusicPlayer");
         }
 
-        // 配置迁移 v1：自动将高可用内置源 bilibili（B 站 DASH）与 qishui（汽水直连）插入老用户解灰列表队首
-        if (Settings.MusicSourcesSchemaVersion < 1)
+        // 配置迁移 v2：下线失效内置解析器（gdmusic/pyncmd/kugou/migu/qq/joox），仅保留实测可用的 bilibili / qishui / kuwo 及用户已启用的 lxMusic / custom
+        if (Settings.MusicSourcesSchemaVersion < 2)
         {
             Settings.EnabledMusicSources ??= [];
             var migrated = new List<string>();
@@ -109,10 +109,15 @@ public class ConfigService
             AddUnique("kuwo");
             foreach (var existing in Settings.EnabledMusicSources)
             {
-                if (!string.IsNullOrWhiteSpace(existing)) AddUnique(existing.Trim());
+                var norm = (existing ?? string.Empty).Trim();
+                if (norm.Equals("lxMusic", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Equals("custom", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddUnique(norm);
+                }
             }
             Settings.EnabledMusicSources = migrated;
-            Settings.MusicSourcesSchemaVersion = 1;
+            Settings.MusicSourcesSchemaVersion = 2;
             SaveSettingsSync();
         }
     }

@@ -93,6 +93,7 @@ public partial class App : Application
 
         // 核心服务单例注册
         services.AddSingleton<ConfigService>();
+        services.AddSingleton<CoverImageTrimService>();
         services.AddSingleton<SecureCredentialStore>();
         services.AddSingleton<OAuthPkceService>();
         services.AddSingleton<PlatformAuthService>();

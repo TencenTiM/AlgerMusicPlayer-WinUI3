@@ -1693,6 +1693,16 @@ public partial class QqMusicService
     /// </summary>
     public static SongItem? NormalizeQqSong(JsonElement item)
     {
+        // 对齐交接文档 4.2：过滤完全下架曲目（action.switch === 0）
+        if (item.TryGetProperty("action", out var actEl) &&
+            actEl.ValueKind == JsonValueKind.Object &&
+            actEl.TryGetProperty("switch", out var swEl) &&
+            swEl.ValueKind == JsonValueKind.Number &&
+            swEl.TryGetInt64(out var swVal) &&
+            swVal == 0)
+        {
+            return null;
+        }
         var mid = item.GetStringProp("mid");
         if (string.IsNullOrWhiteSpace(mid)) mid = item.GetStringProp("songmid");
         var idNum = item.GetLongProp("id");

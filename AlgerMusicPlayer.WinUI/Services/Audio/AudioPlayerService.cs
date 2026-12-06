@@ -1815,11 +1815,11 @@ public class AudioPlayerService : IDisposable
                     return lxUrl;
                 }
 
-                // 多脚本全部失败时：纯第三方模式下兜底自带多源并发（仍绝不走官方接口）
+                // 多脚本全部失败时：纯第三方模式下兜底自带多源并发（仅使用实测可用的 bilibili / qishui / kuwo，仍绝不走官方接口）
                 if (_strictThirdPartyOnly)
                 {
                     var (fallbackBuiltinUrl, fallbackBuiltinPlat) = await _unblockService.MatchAudioUrlAsync(
-                        song, ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic"], ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
+                        song, ["bilibili", "qishui", "kuwo"], ct, preferLossless, userQuality, allowFastStart: canFastStartAndUpgrade);
                     if (!string.IsNullOrWhiteSpace(fallbackBuiltinUrl))
                     {
                         var fbBadge = _unblockService.FormatResolvedQualityBadge(fallbackBuiltinUrl, song, userQuality);
@@ -1838,12 +1838,14 @@ public class AudioPlayerService : IDisposable
             {
                 var enabledBuiltIns = _configService.Settings.EnabledMusicSources.Count > 0
                     ? _configService.Settings.EnabledMusicSources
-                        .Where(s => !s.Equals("lxmusic", StringComparison.OrdinalIgnoreCase) && !s.Equals("custom", StringComparison.OrdinalIgnoreCase))
+                        .Where(s => s.Equals("bilibili", StringComparison.OrdinalIgnoreCase) ||
+                                    s.Equals("qishui", StringComparison.OrdinalIgnoreCase) ||
+                                    s.Equals("kuwo", StringComparison.OrdinalIgnoreCase))
                         .ToList()
-                    : new List<string> { "bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic" };
+                    : new List<string> { "bilibili", "qishui", "kuwo" };
                 if (enabledBuiltIns.Count == 0)
                 {
-                    enabledBuiltIns = ["bilibili", "qishui", "kuwo", "migu", "kugou", "pyncmd", "gdmusic"];
+                    enabledBuiltIns = ["bilibili", "qishui", "kuwo"];
                 }
 
                 var (builtinUrl, builtinPlat) = await _unblockService.MatchAudioUrlAsync(
@@ -3846,6 +3848,9 @@ public class AudioPlayerService : IDisposable
         }
     }
 
+    private string _lastSmtcThumbnailKey = string.Empty;
+    private RandomAccessStreamReference? _lastSmtcThumbnailRef;
+
     private void UpdateSmtcMetadata(SongItem song)
     {
         if (_smtc == null) return;
@@ -3856,9 +3861,16 @@ public class AudioPlayerService : IDisposable
             updater.MusicProperties.Title = song.Name;
             updater.MusicProperties.Artist = song.ArtistText;
             updater.MusicProperties.AlbumTitle = song.AlbumText;
-            if (!string.IsNullOrWhiteSpace(song.PicUrl) && song.PicUrl.StartsWith("http"))
+            if (!string.IsNullOrWhiteSpace(song.PicUrl) && song.PicUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
-                updater.Thumbnail = RandomAccessStreamReference.CreateFromUri(new Uri(song.CoverThumbnailUrl));
+                var thumbUrl = song.CoverThumbnailUrl;
+                var cacheKey = $"{song.Id}|{thumbUrl}";
+                if (!string.Equals(_lastSmtcThumbnailKey, cacheKey, StringComparison.Ordinal) || _lastSmtcThumbnailRef == null)
+                {
+                    _lastSmtcThumbnailKey = cacheKey;
+                    _lastSmtcThumbnailRef = RandomAccessStreamReference.CreateFromUri(new Uri(thumbUrl));
+                }
+                updater.Thumbnail = _lastSmtcThumbnailRef;
             }
             updater.Update();
         }
